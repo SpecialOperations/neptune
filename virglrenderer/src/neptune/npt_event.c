@@ -162,6 +162,30 @@ event_fd_is_valid(const struct npt_event_fd *fd)
 #endif
 }
 
+static void
+event_fd_signal(const struct npt_event_fd *fd)
+{
+#if defined(__linux__)
+   if (fd->fd >= 0) {
+      uint64_t one = 1;
+      ssize_t rc = write(fd->fd, &one, sizeof(one));
+      (void)rc;
+   }
+#elif defined(__APPLE__)
+   if (fd->handle) {
+      struct npt_d3d_library *lib = npt_renderer_get_library();
+      if (lib && lib->pfn_event_signal)
+         lib->pfn_event_signal(fd->handle);
+   }
+#else
+   if (fd->write_fd >= 0) {
+      uint64_t one = 1;
+      ssize_t rc = write(fd->write_fd, &one, sizeof(one));
+      (void)rc;
+   }
+#endif
+}
+
 static uint32_t
 tok_hash(const void *key)
 {
@@ -723,4 +747,32 @@ npt_event_replace_by_token(struct npt_dispatch_context *dispatch,
    }
    mtx_unlock(&ctx->event_mutex);
    return ret;
+}
+
+void
+npt_event_signal_by_token(struct npt_dispatch_context *dispatch,
+                          npt_object_id id)
+{
+   if (!id || !dispatch)
+      return;
+
+   struct npt_context *ctx = npt_context_from_dispatch(dispatch);
+   const uint64_t token = (uint64_t)id;
+   if (!ctx || !ctx->event_proxies)
+      return;
+
+   mtx_lock(&ctx->event_mutex);
+   struct npt_event_proxy *pr = lookup_locked(ctx, token);
+   if (!pr) {
+      mtx_unlock(&ctx->event_mutex);
+      return;
+   }
+   pr->refcount++;
+   mtx_unlock(&ctx->event_mutex);
+
+   event_fd_signal(&pr->proxy);
+
+   mtx_lock(&ctx->event_mutex);
+   npt_event_proxy_unref_locked(ctx, pr, NULL);
+   mtx_unlock(&ctx->event_mutex);
 }

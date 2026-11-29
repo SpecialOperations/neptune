@@ -141,5 +141,7 @@ void npt_event_unpin_dispatched(struct npt_context *ctx);
 struct npt_dispatch_context;
 void *npt_event_replace_by_token(struct npt_dispatch_context *dispatch,
                                   npt_object_id id);
+void npt_event_signal_by_token(struct npt_dispatch_context *dispatch,
+                               npt_object_id id);
 
 #endif /* NPT_EVENT_H */

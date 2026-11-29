@@ -90,6 +90,7 @@ struct npt_d3d_library {
    void *(*pfn_event_create)(int manual_reset, int initial_state);
    void  (*pfn_event_close)(void *handle);
    int   (*pfn_event_dup_fd)(void *handle);
+   void  (*pfn_event_signal)(void *handle);
    /* Optional, darwin: same contract as the vkd3d dmabuf twin below.
     * NULL => CREATE_HEAP_FROM_SHMEM fails cleanly (sync-map fallback). */
    PFN_npt_lib_darwin_open_existing_heap_from_fd pfn_darwin_open_existing_heap_from_fd;

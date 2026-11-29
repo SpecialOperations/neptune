@@ -460,6 +460,13 @@ npt_win32_handle_replace(struct npt_dispatch_context *ctx,
 void *npt_event_replace_by_token(struct npt_dispatch_context *dispatch,
                                   npt_object_id id);
 
+/* Signal an armed event proxy from the host when a SetEventOnCompletion
+ * command is dropped or fails, so its sync-queue worker drains instead
+ * of head-of-line blocking the shared event ring until the device-lost
+ * timeout. */
+void npt_event_signal_by_token(struct npt_dispatch_context *dispatch,
+                               npt_object_id id);
+
 /* Event HANDLEs resolve to their host proxy.  An unregistered token maps
  * to NULL rather than the identity fallback, so a guest that skipped
  * REGISTER_EVENT cannot hand a raw token to a backend that dereferences

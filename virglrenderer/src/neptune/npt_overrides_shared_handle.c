@@ -36,6 +36,8 @@
 
 #include "npt_overrides.h"
 #include "npt_context.h"
+#include "npt_library.h"
+#include "npt_renderer.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -577,6 +579,28 @@ reject_ID3D11Device5_OpenSharedFence(
    return args->ret;
 }
 
+static HRESULT
+override_ID3D11Device5_CreateFence(
+   UNUSED struct npt_dispatch_context *ctx,
+   struct npt_command_ID3D11Device5_CreateFence *args,
+   PFN_ID3D11Device5_CreateFence original)
+{
+   D3D11_FENCE_FLAG flags = args->Flags;
+#ifdef __APPLE__
+   /* Native DXMT fails CreateFence with E_FAIL when D3D11_FENCE_FLAG_SHARED
+    * (0x2) or D3D11_FENCE_FLAG_SHARED_CROSS_ADAPTER (0x4) is set because
+    * D3DKMT is unavailable in dxmt-native.framework.  Strip those flags so
+    * DXMT creates a normal MTLSharedEvent-backed fence instead of leaving the
+    * guest's async fence ID unregistered on the host. */
+   struct npt_d3d_library *lib = npt_renderer_get_library();
+   if (lib && lib->backend == NPT_BACKEND_DXMT)
+      flags = (D3D11_FENCE_FLAG)(flags & ~(0x2u | 0x4u));
+#endif
+   args->ret = original(args->_self, args->InitialValue, flags,
+                        args->ReturnedInterface, args->ppFence);
+   return args->ret;
+}
+
 /* -------------------------------------------------------------------- */
 /* IDXGIKeyedMutex: native DXMT stubs AcquireSync/ReleaseSync           */
 /* -------------------------------------------------------------------- */
@@ -653,6 +677,7 @@ struct npt_dispatch_id3d11device3_overrides npt_id3d11device3_overrides = {
 
 struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides = {
    .OpenSharedFence = reject_ID3D11Device5_OpenSharedFence,
+   .CreateFence = override_ID3D11Device5_CreateFence,
 };
 
 struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides = {
