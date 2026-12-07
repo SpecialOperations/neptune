@@ -39,10 +39,17 @@ npt_ring_notify(struct npt_ring *ring);
 /* buffer_size >> NPT_RING_DIRECT_ORDER threshold. */
 #define NPT_RING_DIRECT_ORDER 4u
 
-/* Grows on demand; oversized upload shmems (> STEADY_MAX) shrink back once
- * drained so a single huge texture burst doesn't pin 128+ MiB forever. */
+/* Grows on demand up to NPT_RING_UPLOAD_MAX_SIZE; oversized upload shmems
+ * (> STEADY_MAX) shrink back once drained so bursts don't stay pinned. */
 #define NPT_RING_UPLOAD_INITIAL_SIZE (1u << 20)
 #define NPT_RING_UPLOAD_STEADY_MAX   (8u << 20)
+
+/* The reusable upload shmem doubles up to this and is then kept for the
+ * ring's lifetime, so this is what one ring holds on to.  128 MiB still
+ * takes a 64 MiB update (a 4096x4096 RGBA8 texture) plus its header
+ * without a shmem per call.  A larger command gets a shmem of its own,
+ * dropped once the host has read it (npt_ring_upload_oneshot_locked). */
+#define NPT_RING_UPLOAD_MAX_SIZE (128u << 20)
 
 /* Grows on demand. */
 #define NPT_RING_REPLY_POOL_MIN_SIZE (1u << 20)
@@ -339,15 +346,23 @@ npt_ring_flush_notify_locked(struct npt_ring *ring)
    }
 }
 
+static void
+npt_ring_upload_release_oneshot_locked(struct npt_ring *ring, bool wait);
+
 /* Drop ring->lock, then deliver any deferred doorbell.  Late delivery
  * is safe: the host re-checks the tail after setting IDLE (Dekker
  * pairing in npt_ring_store_tail), so it never parks with the tail
  * already visible, and a concurrent submitter that still sees IDLE
  * requests its own notify -- a redundant wake at worst, never a
- * missed one. */
+ * missed one.
+ *
+ * Every locked submit ends here, so a one-shot upload shmem goes at
+ * the first submit after the host has read it. */
 static void
 npt_ring_unlock_and_notify(struct npt_ring *ring)
 {
+   if (unlikely(ring->upload_oneshot))
+      npt_ring_upload_release_oneshot_locked(ring, false);
    const bool notify = ring->notify_pending;
    ring->notify_pending = false;
    npt_ring_lock_release(&ring->lock);
@@ -841,15 +856,62 @@ npt_ring_wait_upload_drained_locked(struct npt_ring *ring)
    npt_ring_wait_seqno(ring, ring->upload_horizon_seqno);
 }
 
-/* Caller holds ring->lock.  *out_fresh = a new upload_shmem was
- * just created => caller must roundtrip before the host consumes
- * its res_id (same reason as the reply-pool fresh flag). */
-static bool
+/* Caller holds ring->lock.  Unrefs the one-shot upload shmem once the
+ * host has read past the EXECUTE naming it; with wait, waits for that
+ * first. */
+static void
+npt_ring_upload_release_oneshot_locked(struct npt_ring *ring, bool wait)
+{
+   if (!ring->upload_oneshot)
+      return;
+   if (!npt_ring_seqno_status(ring, ring->upload_oneshot_seqno)) {
+      if (!wait)
+         return;
+      npt_ring_flush_notify_locked(ring);
+      npt_ring_wait_seqno(ring, ring->upload_oneshot_seqno);
+   }
+   npt_renderer_shmem_unref(ring->renderer, ring->upload_oneshot);
+   ring->upload_oneshot = NULL;
+}
+
+/* Caller holds ring->lock.  A command larger than NPT_RING_UPLOAD_MAX_SIZE
+ * gets a shmem sized to it instead of growing the reusable one for good.
+ * Only one is alive at a time -- the next waits for the host to finish
+ * with the previous -- so a ring holds at most one such payload, and only
+ * while the host reads it. */
+static struct npt_renderer_shmem *
+npt_ring_upload_oneshot_locked(struct npt_ring *ring, uint64_t size,
+                               uint32_t *out_offset, bool *out_fresh)
+{
+   npt_ring_upload_release_oneshot_locked(ring, true);
+   ring->upload_oneshot = npt_renderer_shmem_create(ring->renderer,
+                                                    (size_t)size);
+   if (!ring->upload_oneshot)
+      return NULL;
+   /* Nothing names it yet; npt_ring_upload_submitted_locked moves this
+    * past the EXECUTE that does. */
+   ring->upload_oneshot_seqno = ring->cur;
+   *out_offset = 0;
+   *out_fresh = true;
+   return ring->upload_oneshot;
+}
+
+/* Caller holds ring->lock.  Returns the shmem `size` bytes go to, at
+ * *out_offset, or NULL.  *out_fresh = that shmem was just created =>
+ * caller must roundtrip before the host consumes its res_id (same reason
+ * as the reply-pool fresh flag).  Once the EXECUTE naming it is on the
+ * ring, the caller reports it with npt_ring_upload_submitted_locked. */
+static struct npt_renderer_shmem *
 npt_ring_upload_reserve_locked(struct npt_ring *ring, uint32_t size,
                                uint32_t *out_offset, bool *out_fresh)
 {
-   const uint32_t aligned = (size + 7u) & ~7u;
+   /* 64-bit, so a size near 4 GiB cannot wrap the padding. */
+   const uint64_t aligned = ((uint64_t)size + 7u) & ~(uint64_t)7u;
    *out_fresh = false;
+
+   if (aligned > NPT_RING_UPLOAD_MAX_SIZE)
+      return npt_ring_upload_oneshot_locked(ring, aligned, out_offset,
+                                            out_fresh);
 
    if (ring->upload_shmem &&
        ring->upload_size > NPT_RING_UPLOAD_STEADY_MAX &&
@@ -872,6 +934,7 @@ npt_ring_upload_reserve_locked(struct npt_ring *ring, uint32_t size,
          npt_renderer_shmem_unref_async(ring->renderer, ring->upload_shmem);
          ring->upload_shmem = NULL;
       }
+      /* Powers of two from 1 MiB: stops at NPT_RING_UPLOAD_MAX_SIZE. */
       uint32_t new_size = ring->upload_size ? ring->upload_size
                                             : NPT_RING_UPLOAD_INITIAL_SIZE;
       while (new_size < aligned)
@@ -880,7 +943,7 @@ npt_ring_upload_reserve_locked(struct npt_ring *ring, uint32_t size,
       if (!ring->upload_shmem) {
          ring->upload_size = 0;
          ring->upload_used = 0;
-         return false;
+         return NULL;
       }
       ring->upload_size = new_size;
       ring->upload_used = 0;
@@ -892,8 +955,21 @@ npt_ring_upload_reserve_locked(struct npt_ring *ring, uint32_t size,
    }
 
    *out_offset = ring->upload_used;
-   ring->upload_used += aligned;
-   return true;
+   ring->upload_used += (uint32_t)aligned;
+   return ring->upload_shmem;
+}
+
+/* Caller holds ring->lock and has just put the EXECUTE naming `upload`
+ * on the ring: once head passes ring->cur, the host is done with those
+ * bytes. */
+static void
+npt_ring_upload_submitted_locked(struct npt_ring *ring,
+                                 const struct npt_renderer_shmem *upload)
+{
+   if (upload == ring->upload_oneshot)
+      ring->upload_oneshot_seqno = ring->cur;
+   else
+      ring->upload_horizon_seqno = ring->cur;
 }
 
 /*
@@ -986,10 +1062,12 @@ npt_ring_submit_indirect_locked(struct npt_ring *ring, const void *data,
 {
    uint32_t offset = 0;
    bool upload_fresh = false;
-   if (!npt_ring_upload_reserve_locked(ring, size, &offset, &upload_fresh))
+   struct npt_renderer_shmem *upload =
+      npt_ring_upload_reserve_locked(ring, size, &offset, &upload_fresh);
+   if (!upload)
       return false;
 
-   memcpy((uint8_t *)ring->upload_shmem->mmap_ptr + offset, data, size);
+   memcpy((uint8_t *)upload->mmap_ptr + offset, data, size);
 
    if (upload_fresh)
       npt_ring_roundtrip_locked(ring);
@@ -1000,16 +1078,15 @@ npt_ring_submit_indirect_locked(struct npt_ring *ring, const void *data,
       NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RESOURCE,
                              NPT_TRANSPORT_RESOURCE_EXECUTE_CMD_STREAM);
    cmd.header.cmd_size = sizeof(cmd);
-   cmd.res_id = ring->upload_shmem->res_id;
+   cmd.res_id = upload->res_id;
    cmd.offset = offset;
    cmd.size = size;
 
-   if (!npt_ring_submit_locked(ring, &cmd, sizeof(cmd)))
-      return false;
-
-   /* Once head passes here, bytes through offset+size are reusable. */
-   ring->upload_horizon_seqno = ring->cur;
-   return true;
+   /* Marked even on failure: a failed submit may still have written the
+    * EXECUTE, and a one-shot shmem must outlive any EXECUTE naming it. */
+   const bool ok = npt_ring_submit_locked(ring, &cmd, sizeof(cmd));
+   npt_ring_upload_submitted_locked(ring, upload);
+   return ok;
 }
 
 /* Caller holds ring->lock. */
@@ -1082,10 +1159,12 @@ npt_ring_submit_indirect_locked_split(struct npt_ring *ring,
    const uint32_t total = header_size + payload_padded_size;
    uint32_t offset = 0;
    bool upload_fresh = false;
-   if (!npt_ring_upload_reserve_locked(ring, total, &offset, &upload_fresh))
+   struct npt_renderer_shmem *upload =
+      npt_ring_upload_reserve_locked(ring, total, &offset, &upload_fresh);
+   if (!upload)
       return false;
 
-   uint8_t *dst = (uint8_t *)ring->upload_shmem->mmap_ptr + offset;
+   uint8_t *dst = (uint8_t *)upload->mmap_ptr + offset;
    memcpy(dst,               header,  header_size);
    if (payload_size)
       memcpy(dst + header_size, payload, payload_size);
@@ -1099,15 +1178,14 @@ npt_ring_submit_indirect_locked_split(struct npt_ring *ring,
       NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RESOURCE,
                              NPT_TRANSPORT_RESOURCE_EXECUTE_CMD_STREAM);
    cmd.header.cmd_size = sizeof(cmd);
-   cmd.res_id = ring->upload_shmem->res_id;
+   cmd.res_id = upload->res_id;
    cmd.offset = offset;
    cmd.size = total;
 
-   if (!npt_ring_submit_locked(ring, &cmd, sizeof(cmd)))
-      return false;
-
-   ring->upload_horizon_seqno = ring->cur;
-   return true;
+   /* Marked even on failure, as in npt_ring_submit_indirect_locked. */
+   const bool ok = npt_ring_submit_locked(ring, &cmd, sizeof(cmd));
+   npt_ring_upload_submitted_locked(ring, upload);
+   return ok;
 }
 
 bool
@@ -1409,6 +1487,8 @@ npt_ring_create(struct npt_device *device,
    ring->upload_size = 0;
    ring->upload_used = 0;
    ring->upload_horizon_seqno = 0;
+   ring->upload_oneshot = NULL;
+   ring->upload_oneshot_seqno = 0;
 
    npt_profile_register_ring(ring);
 
@@ -1481,6 +1561,8 @@ npt_ring_destroy(struct npt_ring *ring)
    }
    if (ring->upload_shmem)
       npt_renderer_shmem_unref(ring->renderer, ring->upload_shmem);
+   if (ring->upload_oneshot)
+      npt_renderer_shmem_unref(ring->renderer, ring->upload_oneshot);
    npt_shmem_pool_fini(ring->renderer, &ring->reply_pool);
    npt_profile_unregister_ring(ring);
    free(ring);

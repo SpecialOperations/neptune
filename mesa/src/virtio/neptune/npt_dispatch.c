@@ -11,6 +11,7 @@
 
 #include "neptune-protocol/npt_protocol_defs.h"
 
+#include <inttypes.h>
 #include <string.h>
 
 /* ==========================================================================
@@ -421,18 +422,41 @@ npt_dispatch_create_heap_from_shmem(struct npt_ring *ring, uint64_t device_id,
    return hr;
 }
 
+/* Header plus the payload padded to 8 has to fit the 32-bit cmd_size and
+ * ring sizes below. */
+static_assert(NPT_MAX_RESOURCE_UPDATE_BYTES <=
+                 UINT32_MAX - 7u - sizeof(struct npt_cmd_resource_update),
+              "a capped RESOURCE_UPDATE must fit in 32 bits");
+
 bool
 npt_dispatch_resource_update(struct npt_ring *ring, uint64_t resource_host_id,
                              uint32_t subresource, uint32_t row_pitch,
                              uint32_t depth_pitch, const D3D11_BOX *box,
-                             const void *data, uint32_t byte_size,
-                             uint32_t copy_size)
+                             const void *data, uint64_t byte_size,
+                             uint64_t copy_size)
 {
    if (!ring || !resource_host_id || !data || !byte_size ||
        !copy_size || copy_size > byte_size)
       return false;
 
-   const uint32_t payload_aligned = (byte_size + 7u) & ~7u;
+   /* The host skips an update over the shared cap, so it is dropped here
+    * rather than sent.  Every RESOURCE_UPDATE is built in this function,
+    * which keeps the guest from ever emitting one the host refuses.
+    * Logged on the 1st, 2nd, 4th, 8th... drop so a game repeating it
+    * every frame does not flood the log. */
+   if (byte_size > NPT_MAX_RESOURCE_UPDATE_BYTES) {
+      static _Atomic uint32_t dropped;
+      const uint32_t n =
+         atomic_fetch_add_explicit(&dropped, 1, memory_order_relaxed) + 1;
+      if (!(n & (n - 1)))
+         npt_log("resource_update: %" PRIu64 "-byte update of resource "
+                 "0x%" PRIx64 " sub %u exceeds cap %u, dropped (%u so far)",
+                 byte_size, resource_host_id, subresource,
+                 NPT_MAX_RESOURCE_UPDATE_BYTES, n);
+      return false;
+   }
+
+   const uint32_t payload_aligned = ((uint32_t)byte_size + 7u) & ~7u;
    const uint32_t cmd_size = (uint32_t)sizeof(struct npt_cmd_resource_update) +
                              payload_aligned;
 
@@ -446,7 +470,7 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t resource_host_id,
    cmd.subresource = subresource;
    cmd.row_pitch = row_pitch;
    cmd.depth_pitch = depth_pitch;
-   cmd.byte_size = byte_size;
+   cmd.byte_size = (uint32_t)byte_size;
    if (box) {
       cmd.has_box    = 1;
       cmd.box_left   = box->left;
@@ -462,7 +486,8 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t resource_host_id,
     * while the host may consume the full pitch of the final row from
     * the reserved byte_size region. */
    return npt_ring_submit_raw_with_payload(ring, &cmd, sizeof(cmd),
-                                           data, copy_size, payload_aligned);
+                                           data, (uint32_t)copy_size,
+                                           payload_aligned);
 }
 
 /* ==========================================================================

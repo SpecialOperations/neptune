@@ -186,13 +186,15 @@ npt_upload_texture_initial_data(struct npt_device *dev,
       }
       if (copy > full)
          copy = full;
-      if (full == 0 || copy == 0 || full > (uint64_t)(64u << 20))
+      if (full == 0 || copy == 0)
          continue;
+      /* npt_dispatch_resource_update logs and drops a subresource over
+       * NPT_MAX_RESOURCE_UPDATE_BYTES, which leaves that one
+       * uninitialized. */
       npt_dispatch_resource_update(npt_device_method_ring(dev), tex_id, sub,
                                    d->SysMemPitch, d->SysMemSlicePitch,
                                    /*box=*/NULL,
-                                   d->pSysMem, (uint32_t)full,
-                                   (uint32_t)copy);
+                                   d->pSysMem, full, copy);
    }
 }
 

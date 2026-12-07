@@ -12,6 +12,7 @@
 
 #include "util/list.h"
 
+#include <inttypes.h>
 #include <stdlib.h>
 #if defined(_WIN32)
 #include <windows.h>
@@ -954,9 +955,13 @@ npt_d3d11_texture_ensure_map_shmem(struct npt_d3d11_texture *t)
                              (uint64_t)aux->height *
                              (uint64_t)aux->depth;
    const uint64_t aligned_slot = (per_slot + 63u) & ~(uint64_t)63u;
-   /* Per-slot cap; slots are lazily allocated up to NPT_D3D_MAP_SLOT_MAX. */
-   if (per_slot == 0 || aligned_slot > (uint64_t)(64u << 20)) {
-      npt_log("texture_ensure_map_shmem: bad size");
+   /* Per-slot cap: the same per-transfer bound as one RESOURCE_UPDATE.
+    * Slots are lazily allocated up to NPT_D3D_MAP_SLOT_MAX and live as
+    * long as the texture, as buffer slots do. */
+   if (per_slot == 0 || aligned_slot > NPT_MAX_RESOURCE_UPDATE_BYTES) {
+      npt_log("texture_ensure_map_shmem: unsupported slot size %" PRIu64
+              " (%ux%ux%u, %u B/px)", aligned_slot, aux->width,
+              aux->height, aux->depth, aux->bytes_per_pixel);
       return false;
    }
    return npt_d3d_map_ring_alloc_shmem(&aux->map_ring, (uint32_t)aligned_slot);

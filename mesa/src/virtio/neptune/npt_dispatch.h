@@ -145,7 +145,9 @@ HRESULT npt_dispatch_create_heap_from_shmem(struct npt_ring *ring,
                                             uint32_t heap_flags);
 
 /* byte_size is reserved on the ring and is what the host may consume;
- * copy_size (<= byte_size) is how much of `data` is actually read. */
+ * copy_size (<= byte_size) is how much of `data` is actually read.  Both
+ * are 64-bit so callers pass their computed sizes untruncated: an update
+ * over NPT_MAX_RESOURCE_UPDATE_BYTES is logged and dropped (false). */
 bool npt_dispatch_resource_update(struct npt_ring *ring,
                                   uint64_t resource_host_id,
                                   uint32_t subresource,
@@ -153,8 +155,8 @@ bool npt_dispatch_resource_update(struct npt_ring *ring,
                                   uint32_t depth_pitch,
                                   const D3D11_BOX *box,
                                   const void *data,
-                                  uint32_t byte_size,
-                                  uint32_t copy_size);
+                                  uint64_t byte_size,
+                                  uint64_t copy_size);
 
 /* ==========================================================================
  * SHARED

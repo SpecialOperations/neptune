@@ -669,7 +669,9 @@ res12_WriteToSubresource_override(void *self, UINT DstSubresource,
    if (row_bytes && SrcRowPitch > row_bytes)
       copy = full - (SrcRowPitch - row_bytes);
 
-   if (!full || full > (uint64_t)(64u << 20)) {
+   /* Answered here rather than by npt_dispatch_resource_update's drop so
+    * the app gets E_INVALIDARG for an update the host would skip. */
+   if (!full || full > NPT_MAX_RESOURCE_UPDATE_BYTES) {
       npt_log("ID3D12Resource::WriteToSubresource: implausible payload "
               "%" PRIu64 " bytes (sub=%u rows=%u slices=%u pitch=%u)",
               full, DstSubresource, rows, slices, SrcRowPitch);
@@ -693,7 +695,7 @@ res12_WriteToSubresource_override(void *self, UINT DstSubresource,
                                      ((struct npt_com_base *)self)->base.id,
                                      DstSubresource, SrcRowPitch,
                                      SrcDepthPitch, pbox, pSrcData,
-                                     (uint32_t)full, (uint32_t)copy))
+                                     full, copy))
       return NPT_E_FAIL;
    return NPT_S_OK;
 }

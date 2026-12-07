@@ -223,8 +223,10 @@ typedef struct TRITON_DEVICE {
  * itself is shallower than the cap.  The cap matches DXGI's default
  * MaximumFrameLatency (which has no DDI channel): deep enough for full
  * CPU/GPU overlap, shallow enough that queued flips retire within a couple
- * of frames.  Mirrors npt_swapchain.c's latency ring
- * (cap = min(max_frame_latency, NPT_SC_PRESENT_LATENCY)). */
+ * of frames.  Mirrors the guest swapchains' latency ring in
+ * npt_swapchain_common.c
+ * (cap = min(max_frame_latency, NPT_SC_PRESENT_LATENCY)), but not its
+ * NPT_MAX_FRAME_LATENCY cap, which this gate does not read. */
 #define TRITON_PRESENT_MAX_AHEAD      3
 #define TRITON_PRESENT_MAX_EXTENSIONS 4
 #define TRITON_PRESENT_GRACE_MS       100

@@ -234,6 +234,15 @@ struct npt_cmd_resource_update {
    /* followed by `byte_size` bytes of payload */
 };
 
+/* Largest payload one RESOURCE_UPDATE may carry, shared by guest and
+ * host.  The guest drops a larger update instead of sending it, and the
+ * host skips one that arrives anyway, so neither loses the ring over it.
+ * Games send single updates of about 85 MiB (Dead by Daylight mid-match,
+ * Hell Let Loose joining a server) and up to 256 MiB.  At 1 GiB the
+ * header plus the payload padded to 8 still fit the 32-bit cmd_size and
+ * EXECUTE_COMMAND_STREAM size. */
+#define NPT_MAX_RESOURCE_UPDATE_BYTES (1u << 30)
+
 /* API-agnostic; the host dispatch translates to D3D11_MAP / D3D12. */
 #define NPT_MAP_ACCESS_READ          0x1u
 #define NPT_MAP_ACCESS_WRITE         0x2u

@@ -1191,18 +1191,19 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
       }
    }
 
-   if (!byte_size || !copy_size || byte_size > 0xffffffffu) {
+   if (!byte_size || !copy_size) {
       npt_log("ctx_UpdateSubresource: unsupported resource type "
               "(resource=%p sub=%u row=%u depth=%u) -- dropping update",
               pDstResource, DstSubresource, SrcRowPitch, SrcDepthPitch);
       return;
    }
 
+   /* npt_dispatch_resource_update logs and drops an update over
+    * NPT_MAX_RESOURCE_UPDATE_BYTES before it reaches the ring. */
    (void)npt_dispatch_resource_update(npt_device_method_ring(dev), resource_id,
                                       DstSubresource, SrcRowPitch,
                                       SrcDepthPitch, pDstBox,
-                                      pSrcData, (uint32_t)byte_size,
-                                      (uint32_t)copy_size);
+                                      pSrcData, byte_size, copy_size);
 }
 
 /*

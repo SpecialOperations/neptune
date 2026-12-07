@@ -199,12 +199,19 @@ struct npt_ring {
    /* Indirect ("upload") shmem: commands larger than direct_size are
     * copied here and referenced by EXECUTE_COMMAND_STREAM (res_id,
     * offset, size).  Keeps the ring small while allowing multi-MiB
-    * RESOURCE_UPDATE.  Doubles on demand; resets to offset 0 once the
-    * host has caught up past upload_horizon_seqno. */
+    * RESOURCE_UPDATE.  Doubles on demand up to NPT_RING_UPLOAD_MAX_SIZE
+    * (npt_ring.c); resets to offset 0 once the host has caught up past
+    * upload_horizon_seqno. */
    struct npt_renderer_shmem *upload_shmem;
    uint32_t upload_size;
    uint32_t upload_used;
    uint32_t upload_horizon_seqno;
+
+   /* A command too large for upload_shmem travels in this shmem of its
+    * own, unreffed once head passes upload_oneshot_seqno.  NULL when
+    * none is alive. */
+   struct npt_renderer_shmem *upload_oneshot;
+   uint32_t upload_oneshot_seqno;
 
    /* buffer_size >> NPT_RING_DIRECT_ORDER. */
    uint32_t direct_size;

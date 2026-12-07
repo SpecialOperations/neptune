@@ -164,26 +164,37 @@ npt_dispatch_resource_update(struct npt_context *ctx,
    if (npt_cs_decoder_get_fatal(dec))
       return;
 
-   if (cmd.byte_size > NPT_MAX_RESOURCE_UPDATE_BYTES) {
-      npt_log("resource_update: byte_size %u exceeds cap %u",
-              cmd.byte_size, NPT_MAX_RESOURCE_UPDATE_BYTES);
+   /* The payload, padded to 8, follows the body and is used in place:
+    * the stream is the guest's contiguous ring copy or upload shmem.
+    * Padded in 64 bits so no byte_size can wrap it.  One that runs past
+    * the stream leaves no next command to resume at, so that stays
+    * fatal. */
+   const uint64_t payload_aligned =
+      ((uint64_t)cmd.byte_size + 7u) & ~(uint64_t)7u;
+   const void *data = npt_cs_decoder_get_blob_storage(dec, payload_aligned);
+   if (unlikely(!data)) {
+      npt_log("resource_update: %u-byte payload overruns the command "
+              "stream (%zu bytes left)", cmd.byte_size,
+              (size_t)(dec->end - dec->cur));
       npt_cs_decoder_set_fatal(dec);
       return;
    }
+   dec->cur += payload_aligned;
 
-   /* Zero-copy: SHM payload is contiguous so we skip the temp-pool
-    * memcpy on the hot path.  Fall back to alloc_temp if the payload
-    * straddles the stream end (shouldn't happen with contiguous SHM). */
-   const uint32_t payload_aligned = (cmd.byte_size + 7u) & ~7u;
-   void *data = npt_cs_decoder_get_blob_storage(dec, payload_aligned);
-   if (likely(data)) {
-      dec->cur += payload_aligned;
-   } else {
-      data = npt_cs_decoder_alloc_temp(dec, payload_aligned);
-      if (!data) return;
-      npt_cs_decoder_read(dec, payload_aligned, data, cmd.byte_size);
-      if (npt_cs_decoder_get_fatal(dec))
-         return;
+   /* Over the cap the guest keeps to (NPT_MAX_RESOURCE_UPDATE_BYTES):
+    * skip this update alone.  The stream is intact past it, and a fatal
+    * decoder would take the game's whole device down over one upload.
+    * Logged on the 1st, 2nd, 4th, 8th... skip so a game repeating it
+    * every frame does not flood the log. */
+   if (unlikely(cmd.byte_size > NPT_MAX_RESOURCE_UPDATE_BYTES)) {
+      static _Atomic uint32_t skipped;
+      const uint32_t n =
+         atomic_fetch_add_explicit(&skipped, 1, memory_order_relaxed) + 1;
+      if (!(n & (n - 1)))
+         npt_log("resource_update: byte_size %u exceeds cap %u, skipped "
+                 "(%u so far)", cmd.byte_size,
+                 NPT_MAX_RESOURCE_UPDATE_BYTES, n);
+      return;
    }
 
    npt_resource_update(ctx, header->object_id, cmd.subresource,
