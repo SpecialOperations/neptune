@@ -20,6 +20,7 @@
 #define NPT_RESOURCE_H
 
 #include "npt_com.h"
+#include "npt_defer_sync.h"
 #include "npt_renderer.h"
 
 struct npt_d3d11_buffer;
@@ -297,14 +298,9 @@ struct npt_d3d11_buffer_aux {
    bool has_desc;
    struct npt_d3d_map_ring map_ring;
    /* Obelisk: deferred sync of dynamic vertex/index buffers (see npt_overrides_d3d11_context.c).
-    * defer: -1 not decided yet, 0 never deferred, 1 deferred. pend_dirty: the current slot holds writes the host may
-    * not have; pend_discard: the next ship must rename the host buffer first; [synced_lo, synced_hi): bytes shipped
-    * since the last Map. */
+    * defer: -1 not decided yet, 0 never deferred, 1 deferred. */
    int8_t defer;
-   bool pend_dirty, pend_discard;
-   uint32_t synced_lo, synced_hi;
-   /* Instance zero and a distant vertex span are often reused together. */
-   uint32_t other_lo, other_hi;
+   struct npt_defer_tracker defer_sync;
    /* Bounds of the last indexed draw, valid until the next Map. */
    uint32_t index_offset, index_count, index_min, index_max;
    uint8_t index_size;
