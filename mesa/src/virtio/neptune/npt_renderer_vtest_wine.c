@@ -196,25 +196,29 @@ npt_vtest_submit_present_fence(struct npt_renderer *r, uint32_t ring_idx)
 {
    struct npt_vtest *v = (struct npt_vtest *)r;
 
-   const uint32_t batch_count = 1;
    const uint32_t header_words = 1 + 8;
+   struct {
+      uint32_t hdr[VTEST_HDR_SIZE];
+      uint32_t batch_count;
+      struct vcmd_submit_cmd2_batch batch;
+   } pkt;
+   static_assert(sizeof(pkt) ==
+                 sizeof(uint32_t) * (VTEST_HDR_SIZE + 1) +
+                 sizeof(struct vcmd_submit_cmd2_batch),
+                 "present fence packet must have no padding");
 
-   uint32_t hdr[VTEST_HDR_SIZE];
-   hdr[VTEST_CMD_LEN] = header_words;
-   hdr[VTEST_CMD_ID] = VCMD_SUBMIT_CMD2;
-
-   struct vcmd_submit_cmd2_batch batch;
-   memset(&batch, 0, sizeof(batch));
-   batch.flags = VCMD_SUBMIT_CMD2_FLAG_RING_IDX |
-                 VCMD_SUBMIT_CMD2_FLAG_OUT_FENCE_FD;
-   batch.cmd_offset = 0;
-   batch.cmd_size = 0;
-   batch.ring_idx = ring_idx;
+   memset(&pkt, 0, sizeof(pkt));
+   pkt.hdr[VTEST_CMD_LEN] = header_words;
+   pkt.hdr[VTEST_CMD_ID] = VCMD_SUBMIT_CMD2;
+   pkt.batch_count = 1;
+   pkt.batch.flags = VCMD_SUBMIT_CMD2_FLAG_RING_IDX |
+                     VCMD_SUBMIT_CMD2_FLAG_OUT_FENCE_FD;
+   pkt.batch.cmd_offset = 0;
+   pkt.batch.cmd_size = 0;
+   pkt.batch.ring_idx = ring_idx;
 
    EnterCriticalSection(&v->sock_cs);
-   npt_vtest_proto_write(&v->proto, hdr, sizeof(hdr));
-   npt_vtest_proto_write(&v->proto, &batch_count, sizeof(batch_count));
-   npt_vtest_proto_write(&v->proto, &batch, sizeof(batch));
+   npt_vtest_proto_write(&v->proto, &pkt, sizeof(pkt));
    int fd = v->proto.dead
       ? -1 : v->proto.transport->receive_fd(v->proto.transport_ctx);
    npt_vtest_leave(v);
