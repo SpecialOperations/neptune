@@ -118,7 +118,7 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
       .msg_control = msg->msg_control,
       .msg_controllen = msg->msg_controllen,
    };
-   socklen_t _msg_controllen;
+   socklen_t _msg_controllen = 0;
 
    assert(msg->msg_iovlen == 1);
 
@@ -168,9 +168,23 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
       }
 
       if (!want && state == SOCKET_STATE_HEADER) {
-         want = ntohl(hdr.length);
+         const uint32_t payload_len = ntohl(hdr.length);
+         if (unlikely(payload_len == 0 ||
+                      (size_t)payload_len > msg->msg_iov[0].iov_len)) {
+            render_log("failed to receive message: invalid length %u (max %zu)",
+                       payload_len, msg->msg_iov[0].iov_len);
+            if (_msg.msg_control && _msg_controllen) {
+               _msg.msg_controllen = _msg_controllen;
+               int fd_count;
+               const int *fds = get_received_fds(&_msg, &fd_count);
+               for (int i = 0; i < fd_count; i++)
+                  close(fds[i]);
+            }
+            return false;
+         }
+         want = (ssize_t)payload_len;
          _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
-         _msg.msg_iov[0].iov_len = want;
+         _msg.msg_iov[0].iov_len = (size_t)payload_len;
          state = SOCKET_STATE_DATA;
       } else if (!want && state == SOCKET_STATE_DATA) {
          msg->msg_controllen = _msg_controllen;

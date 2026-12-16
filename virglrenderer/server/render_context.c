@@ -415,8 +415,8 @@ render_context_socket_frame_ready(int fd, intptr_t avail_bytes)
       return false;
 
    const uint32_t payload_len = ntohl(hdr.length);
-   if (payload_len > sizeof(union render_context_op_request))
-      return true;
+   if (payload_len == 0 || payload_len > sizeof(union render_context_op_request))
+      return false;
 
    const uint64_t frame_bytes =
       (uint64_t)sizeof(hdr) + (uint64_t)payload_len;
