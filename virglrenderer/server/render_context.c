@@ -6,6 +6,12 @@
 #include "render_context.h"
 
 #include <errno.h>
+#if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+#include <signal.h>
+#include <sys/event.h>
+#undef LIST_ENTRY
+#include <time.h>
+#endif
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -329,6 +335,128 @@ fail:
    return false;
 }
 
+#if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+
+static int
+render_context_create_stop_kq(bool *term_pending)
+{
+   *term_pending = false;
+
+   /* Block SIGTERM before render_state_init so shutdown signals arriving during
+    * Metal/D3D backend startup are queued for orderly teardown rather than
+    * terminating the worker mid-init. */
+   sigset_t set;
+   sigemptyset(&set);
+   sigaddset(&set, SIGTERM);
+   if (sigprocmask(SIG_BLOCK, &set, NULL) != 0)
+      return -1;
+
+   int kq = kqueue();
+   if (kq < 0)
+      return -1;
+
+   struct kevent kev;
+   EV_SET(&kev, SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
+   if (kevent(kq, &kev, 1, NULL, 0, NULL) != 0) {
+      close(kq);
+      return -1;
+   }
+
+   sigset_t pending;
+   if (sigpending(&pending) == 0 && sigismember(&pending, SIGTERM) == 1)
+      *term_pending = true;
+
+   return kq;
+}
+
+static bool
+render_context_drain_socket(struct render_context *ctx, int kq)
+{
+   static const struct timespec zero_timeout = { 0, 0 };
+
+   while (true) {
+      struct kevent ev;
+      const int n = kevent(kq, NULL, 0, &ev, 1, &zero_timeout);
+      if (n < 0) {
+         if (errno == EINTR)
+            continue;
+         return false;
+      }
+      if (n == 0)
+         break;
+
+      if (ev.filter == EVFILT_READ && ev.data > 0) {
+         if (!render_context_dispatch(ctx))
+            return false;
+      } else {
+         break;
+      }
+   }
+
+   return true;
+}
+
+static bool
+render_context_run(struct render_context *ctx, int stop_kq, bool term_pending)
+{
+   if (stop_kq < 0) {
+      while (render_context_dispatch(ctx)) {
+      }
+      return false;
+   }
+
+   struct kevent kev;
+   EV_SET(&kev, ctx->socket.fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+   if (kevent(stop_kq, &kev, 1, NULL, 0, NULL) != 0) {
+      while (render_context_dispatch(ctx)) {
+      }
+      return false;
+   }
+
+   if (term_pending)
+      return render_context_drain_socket(ctx, stop_kq);
+
+   while (true) {
+      struct kevent events[2];
+      const int n = kevent(stop_kq, NULL, 0, events, 2, NULL);
+      if (n < 0) {
+         if (errno == EINTR)
+            continue;
+         return false;
+      }
+
+      bool got_term = false;
+      bool got_read = false;
+      intptr_t read_data = 0;
+      bool read_eof = false;
+
+      for (int i = 0; i < n; i++) {
+         if (events[i].filter == EVFILT_SIGNAL && events[i].ident == SIGTERM) {
+            got_term = true;
+         } else if (events[i].filter == EVFILT_READ &&
+                    (int)events[i].ident == ctx->socket.fd) {
+            got_read = true;
+            read_data = events[i].data;
+            read_eof = (events[i].flags & EV_EOF) != 0;
+         }
+      }
+
+      if (got_read) {
+         if (read_data > 0 || !read_eof) {
+            if (!render_context_dispatch(ctx))
+               return false;
+         } else {
+            return true;
+         }
+      }
+
+      if (got_term)
+         return render_context_drain_socket(ctx, stop_kq);
+   }
+}
+
+#else
+
 static bool
 render_context_run(struct render_context *ctx)
 {
@@ -339,6 +467,8 @@ render_context_run(struct render_context *ctx)
 
    return true;
 }
+
+#endif /* __APPLE__ && !ENABLE_RENDER_SERVER_WORKER_THREAD */
 
 static void
 render_context_fini(struct render_context *ctx)
@@ -461,18 +591,37 @@ render_context_main(const struct render_context_args *args)
 
    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
 
+#if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+   bool term_pending = false;
+   int stop_kq = render_context_create_stop_kq(&term_pending);
+#endif
+
    if (!render_state_init(args->init_flags)) {
+#if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+      if (stop_kq >= 0)
+         close(stop_kq);
+#endif
       close(args->ctx_fd);
       return false;
    }
 
    if (!render_context_init(&ctx, args)) {
+#if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+      if (stop_kq >= 0)
+         close(stop_kq);
+#endif
       render_state_fini();
       close(args->ctx_fd);
       return false;
    }
 
+#if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+   const bool ok = render_context_run(&ctx, stop_kq, term_pending);
+   if (stop_kq >= 0)
+      close(stop_kq);
+#else
    const bool ok = render_context_run(&ctx);
+#endif
    render_context_fini(&ctx);
 
    render_state_fini();

@@ -55,6 +55,9 @@ struct render_worker {
 #else
    pid_t pid;
 #endif
+#if defined(ENABLE_RENDER_SERVER_WORKER_PROCESS) && defined(__APPLE__)
+   bool is_neptune;
+#endif
    bool destroyed;
    bool reaped;
 
@@ -460,6 +463,7 @@ render_worker_jail_detach_workers(struct render_worker_jail *jail)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "render_context.h"
 #include "virglrenderer.h"
@@ -548,6 +552,147 @@ render_worker_spawn(const struct render_context_args *ctx_args)
    return pid;
 }
 
+static uint32_t
+render_worker_drain_timeout_ms(void)
+{
+   const char *env = getenv("VIRGL_WORKER_DRAIN_TIMEOUT_MS");
+   if (!env || !*env)
+      return 2000;
+
+   char *end = NULL;
+   errno = 0;
+   unsigned long val = strtoul(env, &end, 10);
+   if (errno != 0 || end == env || *end != '\0')
+      return 2000;
+   if (val > 30000)
+      return 30000;
+   return (uint32_t)val;
+}
+
+static bool
+render_worker_reap_pid(struct render_worker *worker, bool block)
+{
+   const int options = WEXITED | (block ? 0 : WNOHANG);
+   siginfo_t siginfo;
+   int ret;
+
+   do {
+      memset(&siginfo, 0, sizeof(siginfo));
+      ret = waitid(P_PID, (id_t)worker->pid, &siginfo, options);
+   } while (ret < 0 && errno == EINTR);
+
+   if (ret < 0 && errno == ECHILD) {
+      worker->reaped = true;
+      return true;
+   }
+
+   if (ret == 0 && siginfo.si_pid == worker->pid) {
+      worker->reaped = true;
+      if (siginfo.si_code == CLD_DUMPED) {
+         render_log("worker %d DIED on signal %d (core dumped)", worker->pid,
+                    siginfo.si_status);
+      } else if (siginfo.si_code == CLD_EXITED && siginfo.si_status != 0) {
+         render_log("worker %d exited with status %d", worker->pid,
+                    siginfo.si_status);
+      }
+      return true;
+   }
+
+   return false;
+}
+
+/* Give macOS Neptune workers a bounded grace window to handle SIGTERM, drain
+ * buffered socket requests, and run render_context_fini()/npt_context_destroy()
+ * before falling back to SIGKILL. */
+static void
+render_worker_drain_before_kill(struct render_worker *worker)
+{
+   if (render_worker_reap_pid(worker, false))
+      return;
+
+   const uint32_t timeout_ms = render_worker_drain_timeout_ms();
+   if (timeout_ms == 0) {
+      kill(worker->pid, SIGKILL);
+      return;
+   }
+
+   int kq = kqueue();
+   if (kq < 0) {
+      kill(worker->pid, SIGKILL);
+      return;
+   }
+
+   struct kevent kev;
+   EV_SET(&kev, worker->pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+   if (kevent(kq, &kev, 1, NULL, 0, NULL) < 0) {
+      const int err = errno;
+      close(kq);
+      if (err == ESRCH || err == ENOENT) {
+         if (render_worker_reap_pid(worker, false))
+            return;
+      }
+      kill(worker->pid, SIGKILL);
+      return;
+   }
+
+   if (kill(worker->pid, SIGTERM) < 0 && errno == ESRCH) {
+      close(kq);
+      render_worker_reap_pid(worker, false);
+      return;
+   }
+
+   struct timespec deadline;
+   clock_gettime(CLOCK_MONOTONIC, &deadline);
+   deadline.tv_sec += timeout_ms / 1000;
+   deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000l;
+   if (deadline.tv_nsec >= 1000000000l) {
+      deadline.tv_sec += 1;
+      deadline.tv_nsec -= 1000000000l;
+   }
+
+   bool exited = false;
+   while (true) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+
+      struct timespec rem;
+      if (now.tv_sec > deadline.tv_sec ||
+          (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
+         break;
+      }
+      rem.tv_sec = deadline.tv_sec - now.tv_sec;
+      rem.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+      if (rem.tv_nsec < 0) {
+         rem.tv_sec -= 1;
+         rem.tv_nsec += 1000000000l;
+      }
+
+      struct kevent ev;
+      const int n = kevent(kq, NULL, 0, &ev, 1, &rem);
+      if (n < 0) {
+         if (errno == EINTR)
+            continue;
+         break;
+      }
+      if (n == 0)
+         break;
+
+      if (ev.filter == EVFILT_PROC && (pid_t)ev.ident == worker->pid) {
+         exited = true;
+         break;
+      }
+   }
+
+   close(kq);
+
+   if (render_worker_reap_pid(worker, exited))
+      return;
+
+   render_log("worker %d did not drain within %u ms, sending SIGKILL",
+              worker->pid, timeout_ms);
+   kill(worker->pid, SIGKILL);
+}
+
 #endif /* ENABLE_RENDER_SERVER_WORKER_PROCESS && __APPLE__ */
 
 struct render_worker *
@@ -573,6 +718,7 @@ render_worker_create(struct render_worker_jail *jail,
    {
       const struct render_context_args *ctx_args =
          (const struct render_context_args *)worker->thread_data;
+      worker->is_neptune = (ctx_args->init_flags & VIRGL_RENDERER_NEPTUNE) != 0;
       worker->pid = render_worker_spawn(ctx_args);
       ok = worker->pid >= 0;
    }
@@ -609,8 +755,16 @@ render_worker_destroy(struct render_worker_jail *jail, struct render_worker *wor
    worker->reaped = true;
 #else
    /* kill to make sure the worker exits in finite time */
-   if (!worker->reaped)
+   if (!worker->reaped) {
+#if defined(ENABLE_RENDER_SERVER_WORKER_PROCESS) && defined(__APPLE__)
+      if (worker->is_neptune)
+         render_worker_drain_before_kill(worker);
+      else
+         kill(worker->pid, SIGKILL);
+#else
       kill(worker->pid, SIGKILL);
+#endif
+   }
 #endif
 
    worker->destroyed = true;
