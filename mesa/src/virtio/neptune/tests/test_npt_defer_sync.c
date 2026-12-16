@@ -21,37 +21,37 @@ test_interval_preservation_and_discard(void)
    /* Initial WRITE_DISCARD + Unmap + Draw [0, 1024). */
    npt_defer_tracker_on_map(&t, true);
    npt_defer_tracker_on_unmap(&t, true);
-   assert(npt_defer_tracker_plan_ship(&t, width, 0, 1024,
+   assert(npt_defer_tracker_plan_ship(&t, width, 0, 1024, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(discard == true);
    assert(ship_lo == 0 && ship_hi == 1024);
-   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
 
    /* WRITE_NO_OVERWRITE + Unmap + re-draw [0, 1024): MUST be skipped! */
    npt_defer_tracker_on_map(&t, false);
    npt_defer_tracker_on_unmap(&t, false);
-   assert(!npt_defer_tracker_plan_ship(&t, width, 0, 1024,
+   assert(!npt_defer_tracker_plan_ship(&t, width, 0, 1024, true,
                                        &req_lo, &req_hi, &ship_lo, &ship_hi,
                                        &discard, &skipped));
    assert(skipped == true);
 
    /* Draw newly appended range [10000, 11024): ships only [10000, 11024). */
-   assert(npt_defer_tracker_plan_ship(&t, width, 10000, 11024,
+   assert(npt_defer_tracker_plan_ship(&t, width, 10000, 11024, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(discard == false);
    assert(ship_lo == 10000 && ship_hi == 11024);
-   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
 
    /* Another NO_OVERWRITE: both [0, 1024) and [10000, 11024) stay skipped! */
    npt_defer_tracker_on_map(&t, false);
    npt_defer_tracker_on_unmap(&t, false);
-   assert(!npt_defer_tracker_plan_ship(&t, width, 0, 1024,
+   assert(!npt_defer_tracker_plan_ship(&t, width, 0, 1024, true,
                                        &req_lo, &req_hi, &ship_lo, &ship_hi,
                                        &discard, &skipped));
    assert(skipped == true);
-   assert(!npt_defer_tracker_plan_ship(&t, width, 10000, 11024,
+   assert(!npt_defer_tracker_plan_ship(&t, width, 10000, 11024, true,
                                        &req_lo, &req_hi, &ship_lo, &ship_hi,
                                        &discard, &skipped));
    assert(skipped == true);
@@ -61,17 +61,17 @@ test_interval_preservation_and_discard(void)
    npt_defer_tracker_on_unmap(&t, true);
    npt_defer_tracker_on_map(&t, false);
    npt_defer_tracker_on_unmap(&t, false);
-   assert(npt_defer_tracker_plan_ship(&t, width, 0, 512,
+   assert(npt_defer_tracker_plan_ship(&t, width, 0, 512, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(discard == true);
    assert(ship_lo == 0 && ship_hi == 512);
-   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
 
    /* WRITE_DISCARD resets exact[] and epoch[]. */
    npt_defer_tracker_on_map(&t, true);
    npt_defer_tracker_on_unmap(&t, true);
-   assert(npt_defer_tracker_plan_ship(&t, width, 10000, 11024,
+   assert(npt_defer_tracker_plan_ship(&t, width, 10000, 11024, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(discard == true);
@@ -92,21 +92,21 @@ test_bridged_gap_soundness_across_no_overwrite(void)
     * so [3000, 4000) bridges left to [1000, 4000). */
    npt_defer_tracker_on_map(&t, true);
    npt_defer_tracker_on_unmap(&t, true);
-   assert(npt_defer_tracker_plan_ship(&t, width, 0, 1000,
+   assert(npt_defer_tracker_plan_ship(&t, width, 0, 1000, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(ship_lo == 0 && ship_hi == 1000);
-   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
 
-   assert(npt_defer_tracker_plan_ship(&t, width, 3000, 4000,
+   assert(npt_defer_tracker_plan_ship(&t, width, 3000, 4000, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(ship_lo == 1000 && ship_hi == 4000);
-   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
 
    /* Same epoch draw of [1500, 2000) inside the bridged gap is skipped AND
     * promotes [1500, 2000) into exact[]. */
-   assert(!npt_defer_tracker_plan_ship(&t, width, 1500, 2000,
+   assert(!npt_defer_tracker_plan_ship(&t, width, 1500, 2000, true,
                                        &req_lo, &req_hi, &ship_lo, &ship_hi,
                                        &discard, &skipped));
    assert(skipped == true);
@@ -116,37 +116,149 @@ test_bridged_gap_soundness_across_no_overwrite(void)
     * so [2200, 2800) MUST NOT be skipped! */
    npt_defer_tracker_on_map(&t, false);
    npt_defer_tracker_on_unmap(&t, false);
-   assert(npt_defer_tracker_plan_ship(&t, width, 2200, 2800,
+   assert(npt_defer_tracker_plan_ship(&t, width, 2200, 2800, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(skipped == false);
    assert(ship_lo == 2000 && ship_hi == 3000);
-   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
 
    /* [1500, 2000) was promoted to exact[], so it is still skipped. */
-   assert(!npt_defer_tracker_plan_ship(&t, width, 1500, 2000,
+   assert(!npt_defer_tracker_plan_ship(&t, width, 1500, 2000, true,
                                        &req_lo, &req_hi, &ship_lo, &ship_hi,
                                        &discard, &skipped));
    assert(skipped == true);
 }
 
 static void
+test_ship_all_and_sparse_not_marked_exact(void)
+{
+   struct npt_defer_tracker t;
+   memset(&t, 0, sizeof(t));
+
+   const uint32_t width = 65536u;
+   uint32_t req_lo = 0, req_hi = 0, ship_lo = 0, ship_hi = 0;
+   bool discard = false, skipped = false;
+
+   /* Fallback ship_all (record_exact = false) clears pend_dirty for this
+    * epoch, but MUST NOT poison exact[] as permanently synced. */
+   npt_defer_tracker_on_map(&t, false);
+   npt_defer_tracker_on_unmap(&t, false);
+   assert(npt_defer_tracker_plan_ship(&t, width, 0, width, false,
+                                      &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                      &discard, &skipped));
+   assert(ship_lo == 0 && ship_hi == width);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, false);
+   assert(!t.pend_dirty);
+   assert(t.exact_count == 0);
+
+   /* Next WRITE_NO_OVERWRITE writing [1024, 2048) MUST ship it! */
+   npt_defer_tracker_on_map(&t, false);
+   npt_defer_tracker_on_unmap(&t, false);
+   assert(npt_defer_tracker_plan_ship(&t, width, 1024, 2048, true,
+                                      &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                      &discard, &skipped));
+   assert(!skipped);
+   assert(ship_lo == 1024 && ship_hi == 2048);
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
+
+   /* Indexed bounding box (record_exact = false) ships [10000, 12000) cleanly
+    * within the same epoch, but does not promote skipped or shipped ranges to
+    * exact[] across subsequent NO_OVERWRITE writes. */
+   assert(npt_defer_tracker_plan_ship(&t, width, 10000, 12000, false,
+                                      &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                      &discard, &skipped));
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, false);
+   assert(!npt_defer_tracker_plan_ship(&t, width, 10500, 11000, false,
+                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                       &discard, &skipped));
+   assert(skipped);
+
+   /* App now overwrites [10500, 11000) under fence-protected NO_OVERWRITE. */
+   npt_defer_tracker_on_map(&t, false);
+   npt_defer_tracker_on_unmap(&t, false);
+   assert(npt_defer_tracker_plan_ship(&t, width, 10500, 11000, false,
+                                      &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                      &discard, &skipped));
+   assert(!skipped);
+   assert(ship_lo == 10500 && ship_hi == 11000);
+}
+
+static void
+test_exact_epoch_invalidation_and_restarts(void)
+{
+   struct npt_defer_tracker t;
+   memset(&t, 0, sizeof(t));
+   t.exact_epoch = 1;
+
+   const uint32_t width = 65536u;
+   uint32_t req_lo = 0, req_hi = 0, ship_lo = 0, ship_hi = 0;
+   bool discard = false, skipped = false;
+
+   /* Epoch 1: Draw [0, 4096) with record_exact = true. */
+   npt_defer_tracker_sync_epoch(&t, 1);
+   npt_defer_tracker_on_map(&t, true);
+   npt_defer_tracker_on_unmap(&t, true);
+   assert(npt_defer_tracker_plan_ship(&t, width, 0, 4096, true,
+                                      &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                      &discard, &skipped));
+   npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
+   assert(t.exact_count == 1);
+
+   /* Present / Flush / GetData(S_OK) bumps sync_epoch -> 2.
+    * Ring-buffer reuse at [0, 4096) with WRITE_NO_OVERWRITE MUST invalidate
+    * exact[] and re-upload [0, 4096)! */
+   npt_defer_tracker_sync_epoch(&t, 2);
+   npt_defer_tracker_on_map(&t, false);
+   npt_defer_tracker_on_unmap(&t, false);
+   assert(t.exact_count == 0);
+   assert(npt_defer_tracker_plan_ship(&t, width, 0, 4096, true,
+                                      &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                      &discard, &skipped));
+   assert(!skipped);
+
+   /* Primitive restart filtering: 16-bit 0xFFFF and 32-bit 0xFFFFFFFF. */
+   uint16_t idx16_mixed[] = { 10u, 0xFFFFu, 25u, 12u, 0xFFFFu };
+   uint32_t vmin = 0, vmax = 0;
+   assert(npt_defer_scan_indices(idx16_mixed, 5, 2, &vmin, &vmax));
+   assert(vmin == 10u && vmax == 25u);
+
+   uint16_t idx16_only_restart[] = { 0xFFFFu, 0xFFFFu };
+   assert(!npt_defer_scan_indices(idx16_only_restart, 2, 2, &vmin, &vmax));
+
+   uint32_t idx32_mixed[] = { 0xFFFFFFFFu, 5u, 100u, 0xFFFFFFFFu };
+   assert(npt_defer_scan_indices(idx32_mixed, 4, 4, &vmin, &vmax));
+   assert(vmin == 5u && vmax == 100u);
+
+   uint32_t idx32_only_restart[] = { 0xFFFFFFFFu };
+   assert(!npt_defer_scan_indices(idx32_only_restart, 1, 4, &vmin, &vmax));
+}
+
+static void
 test_instancing_elision(void)
 {
    /* No instanced elements: never ship instance-0 [off, off+stride). */
-   assert(!npt_defer_slot_needs_instance0(true, false, 0u, 0, 100, 36));
-   assert(!npt_defer_slot_needs_instance0(true, false, 0u, 0, 0, 0));
+   assert(!npt_defer_slot_needs_instance0(true, false, 0u, true, 0, 100, 36));
+   assert(!npt_defer_slot_needs_instance0(true, false, 0u, false, 0, 0, 0));
 
-   /* Slot 1 has PER_INSTANCE_DATA, slot 0 has only PER_VERTEX_DATA. */
-   const uint32_t slots = 1u << 1;
-   assert(!npt_defer_slot_needs_instance0(true, true, slots, 0, 100, 36));
-   assert(npt_defer_slot_needs_instance0(true, true, slots, 1, 100, 36));
-   assert(!npt_defer_slot_needs_instance0(true, true, slots, 1, 0, 36));
-   assert(npt_defer_slot_needs_instance0(true, true, slots, 1, 0, 0));
+   /* Per-vertex slot filtering: slot 0 is per-vertex, slot 1 is per-instance. */
+   const uint32_t pv_slots = 1u << 0;
+   const uint32_t inst_slots = 1u << 1;
+   assert(npt_defer_slot_needs_vertices(true, pv_slots, 0));
+   assert(!npt_defer_slot_needs_vertices(true, pv_slots, 1));
+   assert(npt_defer_slot_needs_vertices(false, 0u, 1));
+
+   /* Per-instance slot skipped vertex range, so instance 0 MUST still ship
+    * even when first == 0 and count == 36! */
+   assert(!npt_defer_slot_needs_instance0(true, true, inst_slots, true, 0, 100, 36));
+   assert(npt_defer_slot_needs_instance0(true, true, inst_slots, false, 1, 0, 36));
+   assert(npt_defer_slot_needs_instance0(true, true, inst_slots, true, 1, 100, 36));
+   assert(!npt_defer_slot_needs_instance0(true, true, inst_slots, true, 1, 0, 36));
+   assert(npt_defer_slot_needs_instance0(true, true, inst_slots, false, 1, 0, 0));
 
    /* Unknown input layout falls back conservatively. */
-   assert(npt_defer_slot_needs_instance0(false, true, ~0u, 0, 100, 36));
-   assert(!npt_defer_slot_needs_instance0(false, true, ~0u, 0, 0, 36));
+   assert(npt_defer_slot_needs_instance0(false, true, ~0u, true, 0, 100, 36));
+   assert(!npt_defer_slot_needs_instance0(false, true, ~0u, true, 0, 0, 36));
 
    /* DrawInstanced with many instances is still bounded when no instanced elements. */
    assert(npt_defer_draw_is_bounded(true, false, 128, 4));
@@ -200,17 +312,17 @@ test_span_coalescing(void)
    for (uint32_t i = 0; i < 24; i++) {
       uint32_t lo = i * 16384u;
       uint32_t hi = lo + 256u;
-      assert(npt_defer_tracker_plan_ship(&t, width, lo, hi,
+      assert(npt_defer_tracker_plan_ship(&t, width, lo, hi, true,
                                          &req_lo, &req_hi, &ship_lo, &ship_hi,
                                          &discard, &skipped));
-      npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi);
+      npt_defer_tracker_commit_ship(&t, width, req_lo, req_hi, ship_lo, ship_hi, true);
       assert(t.exact_count <= NPT_DEFER_MAX_SPANS);
       assert(t.epoch_count <= NPT_DEFER_MAX_SPANS);
    }
 
    /* Partial overlap trims already-synced prefix. */
    uint32_t last_lo = 23u * 16384u;
-   assert(npt_defer_tracker_plan_ship(&t, width, last_lo + 128u, last_lo + 512u,
+   assert(npt_defer_tracker_plan_ship(&t, width, last_lo + 128u, last_lo + 512u, true,
                                       &req_lo, &req_hi, &ship_lo, &ship_hi,
                                       &discard, &skipped));
    assert(ship_lo == last_lo + 256u);
@@ -222,6 +334,8 @@ main(void)
 {
    test_interval_preservation_and_discard();
    test_bridged_gap_soundness_across_no_overwrite();
+   test_ship_all_and_sparse_not_marked_exact();
+   test_exact_epoch_invalidation_and_restarts();
    test_instancing_elision();
    test_span_coalescing();
    printf("test_npt_defer_sync: PASS\n");

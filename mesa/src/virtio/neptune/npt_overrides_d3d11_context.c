@@ -118,6 +118,7 @@ npt_d3d11_map_to_access_flags(D3D11_MAP map_type)
  */
 #define NPT_CTX_RTV_SLOTS 8
 #define NPT_CTX_VIEWPORTS 16
+#define NPT_DEFER_VB_SLOTS 32
 
 struct npt_d3d11_context_aux {
    bool om_known;
@@ -126,10 +127,26 @@ struct npt_d3d11_context_aux {
    bool rs_known;
    UINT viewport_count;
    D3D11_VIEWPORT viewports[NPT_CTX_VIEWPORTS];
+   struct list_head ctx_list_head;
+   int8_t immediate_state; /* -1 unknown, 0 deferred, 1 immediate */
+   bool ia_bindings_unknown;
+   bool il_known;
+   bool has_instanced_elements;
+   uint32_t instanced_slots;
+   uint32_t per_vertex_slots;
+   uint32_t vb_bound;
+   struct npt_d3d11_buffer *vb[NPT_DEFER_VB_SLOTS];
+   UINT vb_stride[NPT_DEFER_VB_SLOTS], vb_offset[NPT_DEFER_VB_SLOTS];
+   struct npt_d3d11_buffer *ib;
+   DXGI_FORMAT ib_format;
+   UINT ib_offset;
 };
 
 static atomic_flag npt_ctx_state_lock = ATOMIC_FLAG_INIT;
-static struct npt_d3d11_context_aux *npt_om_writer, *npt_rs_writer;
+static struct npt_d3d11_context_aux *npt_om_writer, *npt_rs_writer, *npt_ia_writer;
+static struct list_head npt_ctx_aux_list = { &npt_ctx_aux_list, &npt_ctx_aux_list };
+static struct list_head npt_defer_pend_list = { &npt_defer_pend_list, &npt_defer_pend_list };
+static _Atomic uint64_t npt_defer_sync_epoch = 1;
 
 static void
 npt_ctx_state_take(void)
@@ -161,6 +178,10 @@ npt_ctx_aux_destroy(void *aux_raw)
       npt_om_writer = NULL;
    if (npt_rs_writer == aux)
       npt_rs_writer = NULL;
+   if (npt_ia_writer == aux)
+      npt_ia_writer = NULL;
+   if (aux)
+      list_delinit(&aux->ctx_list_head);
    npt_ctx_state_give();
    if (aux) {
       npt_ctx_unhold_views(aux->rtv, NPT_CTX_RTV_SLOTS);
@@ -173,7 +194,17 @@ static void
 npt_ctx_aux_init(struct npt_com_base *com, struct npt_device *dev, uint64_t host_id)
 {
    (void)dev; (void)host_id;
+   struct npt_d3d11_context_aux *aux = com->aux;
    com->aux_destroy = npt_ctx_aux_destroy;
+   if (aux) {
+      aux->immediate_state = -1;
+      aux->has_instanced_elements = true;
+      aux->instanced_slots = ~0u;
+      aux->per_vertex_slots = ~0u;
+      npt_ctx_state_take();
+      list_addtail(&aux->ctx_list_head, &npt_ctx_aux_list);
+      npt_ctx_state_give();
+   }
 }
 
 /* known = false: this context changed its render targets in a way not mirrored here. */
@@ -332,13 +363,15 @@ ctx_RSGetViewports_override(void *self, UINT *pNumViewports, D3D11_VIEWPORT *pVi
       npt_id3d11devicecontext_default_RSGetViewports(self, pNumViewports, pViewports);
 }
 
-static void npt_defer_reset_bindings(void *self, bool il_known);
+static void npt_defer_reset_bindings(void *self, bool il_known, bool unknown);
+static void npt_defer_flush_all_pending(void *self);
 
 static void NPT_STDMETHODCALLTYPE
 ctx1_SwapDeviceContextState_override(void *self, ID3DDeviceContextState *pState,
                                      ID3DDeviceContextState **ppPreviousState)
 {
-   npt_defer_reset_bindings(self, false);
+   npt_defer_flush_all_pending(self);
+   npt_defer_reset_bindings(self, false, true);
    npt_ctx_record_om(self, false, 0, NULL, NULL);
    npt_ctx_record_rs(self, false, 0, NULL);
    npt_id3d11devicecontext1_default_SwapDeviceContextState(self, pState, ppPreviousState);
@@ -347,8 +380,9 @@ ctx1_SwapDeviceContextState_override(void *self, ID3DDeviceContextState *pState,
 static void NPT_STDMETHODCALLTYPE
 ctx_ExecuteCommandList_override(void *self, ID3D11CommandList *pCommandList, BOOL RestoreContextState)
 {
+   npt_defer_flush_all_pending(self);
    if (!RestoreContextState) {
-      npt_defer_reset_bindings(self, true);
+      npt_defer_reset_bindings(self, true, false);
       npt_ctx_record_cleared(self);
    }
    npt_id3d11devicecontext_default_ExecuteCommandList(self, pCommandList, RestoreContextState);
@@ -358,7 +392,7 @@ static HRESULT NPT_STDMETHODCALLTYPE
 ctx_FinishCommandList_override(void *self, BOOL RestoreDeferredContextState, ID3D11CommandList **ppCommandList)
 {
    if (!RestoreDeferredContextState) {
-      npt_defer_reset_bindings(self, true);
+      npt_defer_reset_bindings(self, true, false);
       npt_ctx_record_cleared(self);
    }
    return npt_id3d11devicecontext_default_FinishCommandList(self, RestoreDeferredContextState, ppCommandList);
@@ -377,13 +411,11 @@ ctx_FinishCommandList_override(void *self, BOOL RestoreDeferredContextState, ID3
  * in the same slot memory). Draws whose reads cannot be bounded (instancing, indirect, DrawAuto, a static index buffer)
  * ship whole buffers, as before. Copies flush whole buffers first. NPT_DEFER_DYNAMIC=0 turns this off.
  */
-#define NPT_DEFER_MAX_CTX 8
-#define NPT_DEFER_VB_SLOTS 32
-
 struct npt_d3d11_input_layout_aux {
    bool known;
    bool has_instanced_elements;
    uint32_t instanced_slots;
+   uint32_t per_vertex_slots;
 };
 
 static const GUID *const input_layout_tiers[] = {
@@ -416,82 +448,108 @@ dev_CreateInputLayout_override(void *self, const D3D11_INPUT_ELEMENT_DESC *pInpu
          npt_com_family_aux(*ppInputLayout, npt_input_layout_aux_destroy);
       if (la) {
          bool has_inst = false;
-         uint32_t slots = 0;
+         uint32_t inst_slots = 0, vert_slots = 0;
          if (pInputElementDescs) {
             for (UINT i = 0; i < NumElements; i++) {
+               const uint32_t bit = pInputElementDescs[i].InputSlot < 32
+                                       ? (1u << pInputElementDescs[i].InputSlot)
+                                       : ~0u;
                if (pInputElementDescs[i].InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA) {
                   has_inst = true;
-                  slots |= pInputElementDescs[i].InputSlot < 32
-                              ? (1u << pInputElementDescs[i].InputSlot)
-                              : ~0u;
+                  inst_slots |= bit;
+               } else {
+                  vert_slots |= bit;
                }
             }
          }
          la->known = true;
          la->has_instanced_elements = has_inst;
-         la->instanced_slots = slots;
+         la->instanced_slots = inst_slots;
+         la->per_vertex_slots = vert_slots;
       }
    }
    return hr;
 }
 
-struct npt_defer_ctx {
-   void *self;
-   bool immediate;
-   bool il_known;
-   bool has_instanced_elements;
-   uint32_t instanced_slots;
-   uint32_t vb_bound;
-   struct npt_d3d11_buffer *vb[NPT_DEFER_VB_SLOTS];
-   UINT vb_stride[NPT_DEFER_VB_SLOTS], vb_offset[NPT_DEFER_VB_SLOTS];
-   struct npt_d3d11_buffer *ib;
-   DXGI_FORMAT ib_format;
-   UINT ib_offset;
-};
+static struct { uint64_t ships, bytes, full, skipped; } npt_defer_stats;
 
-static struct npt_defer_ctx npt_defer_ctxs[NPT_DEFER_MAX_CTX];
-static struct { uint64_t ships, bytes, full, skipped, t0; } npt_defer_stats;
-
+static bool npt_defer_on;
 static bool npt_defer_batch_enabled;
 static bool npt_defer_sse41;
+static atomic_int npt_defer_init_once = 0;
+
+void
+npt_defer_on_gpu_sync(void)
+{
+   atomic_fetch_add_explicit(&npt_defer_sync_epoch, 1, memory_order_release);
+}
+
+static void
+npt_defer_init_impl(void)
+{
+   char buf[8];
+   DWORD n = GetEnvironmentVariableA("NPT_DEFER_DYNAMIC", buf, sizeof(buf));
+   npt_defer_on = !(n > 0 && n < sizeof(buf) && buf[0] == '0');
+   n = GetEnvironmentVariableA("NPT_DEFER_BATCH", buf, sizeof(buf));
+   npt_defer_batch_enabled = npt_defer_on && !(n > 0 && n < sizeof(buf) && buf[0] == '0');
+#if defined(__x86_64__) && defined(__GNUC__)
+   unsigned a, b, c, d;
+   npt_defer_sse41 = npt_defer_on && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_1);
+#endif
+   npt_log("deferred dynamic VB/IB sync %s, batch %d, SSE4.1 %d",
+           npt_defer_on ? "on" : "off", npt_defer_batch_enabled, npt_defer_sse41);
+}
 
 static bool
 npt_defer_enabled(void)
 {
-   static int on = -1;
-   if (on < 0) {
-      char buf[8];
-      DWORD n = GetEnvironmentVariableA("NPT_DEFER_DYNAMIC", buf, sizeof(buf));
-      on = !(n > 0 && n < sizeof(buf) && buf[0] == '0');
-      n = GetEnvironmentVariableA("NPT_DEFER_BATCH", buf, sizeof(buf));
-      npt_defer_batch_enabled = on && !(n > 0 && n < sizeof(buf) && buf[0] == '0');
-#if defined(__x86_64__) && defined(__GNUC__)
-      unsigned a, b, c, d;
-      npt_defer_sse41 = on && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_1);
-#endif
-      npt_log("deferred dynamic VB/IB sync %s, batch %d, SSE4.1 %d",
-              on ? "on" : "off", npt_defer_batch_enabled, npt_defer_sse41);
-   }
-   return on;
+   NPT_CALL_ONCE(npt_defer_init_once, npt_defer_init_impl());
+   return npt_defer_on;
 }
 
-static struct npt_defer_ctx *
-npt_defer_ctx_get(void *self, bool create)
+static struct npt_d3d11_context_aux *
+npt_defer_ctx_get(void *self)
 {
-   for (unsigned i = 0; i < NPT_DEFER_MAX_CTX; i++)
-      if (npt_defer_ctxs[i].self == self)
-         return &npt_defer_ctxs[i];
-   if (!create)
-      return NULL;
-   for (unsigned i = 0; i < NPT_DEFER_MAX_CTX; i++)
-      if (!npt_defer_ctxs[i].self) {
-         struct npt_defer_ctx *c = &npt_defer_ctxs[i];
-         memset(c, 0, sizeof(*c));
-         c->self = self;
-         c->immediate = npt_id3d11devicecontext_default_GetType(self) == D3D11_DEVICE_CONTEXT_IMMEDIATE;
-         return c;
-      }
-   return NULL;
+   return (struct npt_d3d11_context_aux *)
+      npt_com_family_aux(self, npt_ctx_aux_destroy);
+}
+
+static bool
+npt_defer_ctx_is_immediate(void *self, struct npt_d3d11_context_aux *c)
+{
+   if (!c)
+      return false;
+   if (c->immediate_state < 0)
+      c->immediate_state =
+         npt_id3d11devicecontext_default_GetType(self) == D3D11_DEVICE_CONTEXT_IMMEDIATE
+            ? 1 : 0;
+   return c->immediate_state == 1;
+}
+
+static void
+npt_defer_pend_list_add(struct npt_d3d11_buffer_aux *aux)
+{
+   if (!aux)
+      return;
+   npt_ctx_state_take();
+   if (!aux->in_pend_list) {
+      list_addtail(&aux->pend_head, &npt_defer_pend_list);
+      aux->in_pend_list = true;
+   }
+   npt_ctx_state_give();
+}
+
+static void
+npt_defer_pend_list_remove(struct npt_d3d11_buffer_aux *aux)
+{
+   if (!aux)
+      return;
+   npt_ctx_state_take();
+   if (aux->in_pend_list) {
+      list_delinit(&aux->pend_head);
+      aux->in_pend_list = false;
+   }
+   npt_ctx_state_give();
 }
 
 /* Whether this buffer's DISCARD/NO_OVERWRITE Unmaps on this context are deferred. */
@@ -509,22 +567,27 @@ npt_defer_buffer(void *self, struct npt_d3d11_buffer *b)
    }
    if (!aux->defer)
       return false;
-   struct npt_defer_ctx *c = npt_defer_ctx_get(self, true);
-   return c && c->immediate;
+   struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
+   return npt_defer_ctx_is_immediate(self, c);
 }
 
 static void
-npt_defer_reset_bindings(void *self, bool il_known)
+npt_defer_reset_bindings(void *self, bool il_known, bool unknown)
 {
-   struct npt_defer_ctx *c = npt_defer_ctx_get(self, false);
+   struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
    if (!c)
       return;
    memset(c->vb, 0, sizeof(c->vb));
    c->vb_bound = 0;
    c->ib = NULL;
+   c->ia_bindings_unknown = unknown;
    c->il_known = il_known;
    c->has_instanced_elements = !il_known;
    c->instanced_slots = il_known ? 0u : ~0u;
+   c->per_vertex_slots = il_known ? 0u : ~0u;
+   npt_ctx_state_take();
+   npt_ia_writer = unknown ? NULL : c;
+   npt_ctx_state_give();
 }
 
 /* Only batch adjacent uploads within a single call. Each command retains
@@ -566,6 +629,7 @@ npt_defer_flush_batch(struct npt_defer_batch *batch)
          struct npt_d3d11_buffer *b = (struct npt_d3d11_buffer *)batch->entries[i].buf;
          struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
          npt_defer_tracker_on_submit_failed(&aux->defer_sync, batch->entries[i].discard);
+         npt_defer_pend_list_add(aux);
       }
       batch->count = 0;
       return;
@@ -578,15 +642,19 @@ npt_defer_flush_batch(struct npt_defer_batch *batch)
 }
 
 static inline __attribute__((always_inline)) void
-npt_defer_ship(struct npt_defer_batch *batch, struct npt_d3d11_buffer *b, uint64_t lo, uint64_t hi)
+npt_defer_ship(struct npt_defer_batch *batch, struct npt_d3d11_buffer *b,
+               uint64_t lo, uint64_t hi, bool record_exact)
 {
    struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
    if (!aux)
       return;
+   npt_defer_tracker_sync_epoch(
+      &aux->defer_sync,
+      atomic_load_explicit(&npt_defer_sync_epoch, memory_order_acquire));
    const uint32_t width = npt_d3d11_buffer_get_byte_width(b);
    uint32_t req_lo = 0, req_hi = 0, ship_lo = 0, ship_hi = 0;
    bool discard = false, skipped = false;
-   if (!npt_defer_tracker_plan_ship(&aux->defer_sync, width, lo, hi,
+   if (!npt_defer_tracker_plan_ship(&aux->defer_sync, width, lo, hi, record_exact,
                                     &req_lo, &req_hi, &ship_lo, &ship_hi,
                                     &discard, &skipped)) {
       if (skipped)
@@ -609,7 +677,10 @@ npt_defer_ship(struct npt_defer_batch *batch, struct npt_d3d11_buffer *b, uint64
              flags, ship_lo, ship_hi, &seqno))
          return;
       npt_d3d11_buffer_mark_slot_submitted(b, slot, seqno, ring);
-      npt_defer_tracker_commit_ship(&aux->defer_sync, width, req_lo, req_hi, ship_lo, ship_hi);
+      npt_defer_tracker_commit_ship(&aux->defer_sync, width, req_lo, req_hi,
+                                    ship_lo, ship_hi, record_exact);
+      if (!aux->defer_sync.pend_dirty)
+         npt_defer_pend_list_remove(aux);
       npt_defer_stats.ships++;
       npt_defer_stats.bytes += ship_hi - ship_lo;
       if (ship_lo == 0 && ship_hi == width)
@@ -621,8 +692,10 @@ npt_defer_ship(struct npt_defer_batch *batch, struct npt_d3d11_buffer *b, uint64
       if (npt_defer_batch_coalesce(batch->entries, &batch->count, b, slot,
                                    ship_lo, ship_hi, discard,
                                    &merged_lo, &merged_hi, &byte_delta)) {
-         npt_defer_tracker_commit_ship(&aux->defer_sync, width,
-                                       req_lo, req_hi, merged_lo, merged_hi);
+         npt_defer_tracker_commit_ship(&aux->defer_sync, width, req_lo, req_hi,
+                                       merged_lo, merged_hi, record_exact);
+         if (!aux->defer_sync.pend_dirty)
+            npt_defer_pend_list_remove(aux);
          if (byte_delta > 0)
             npt_defer_stats.bytes += (uint64_t)byte_delta;
          if (merged_lo == 0 && merged_hi == width)
@@ -634,8 +707,10 @@ npt_defer_ship(struct npt_defer_batch *batch, struct npt_d3d11_buffer *b, uint64
          batch->entries[i].lo = ship_lo;
          batch->entries[i].hi = ship_hi;
          batch->entries[i].discard = discard;
-         npt_defer_tracker_commit_ship(&aux->defer_sync, width,
-                                       req_lo, req_hi, ship_lo, ship_hi);
+         npt_defer_tracker_commit_ship(&aux->defer_sync, width, req_lo, req_hi,
+                                       ship_lo, ship_hi, record_exact);
+         if (!aux->defer_sync.pend_dirty)
+            npt_defer_pend_list_remove(aux);
          npt_defer_stats.ships++;
          npt_defer_stats.bytes += ship_hi - ship_lo;
          if (ship_lo == 0 && ship_hi == width)
@@ -656,7 +731,7 @@ static void
 npt_defer_ship_all(struct npt_defer_batch *batch, struct npt_d3d11_buffer *b)
 {
    if (b)
-      npt_defer_ship(batch, b, 0, npt_d3d11_buffer_get_byte_width(b));
+      npt_defer_ship(batch, b, 0, npt_d3d11_buffer_get_byte_width(b), false);
 }
 
 /* Bindings hold no reference (that would change the game's visible refcounts); a destroyed buffer is dropped from
@@ -676,7 +751,7 @@ npt_defer_next_slot(uint32_t *mask)
 }
 
 static void
-npt_defer_bind_vertex(struct npt_defer_ctx *c, unsigned slot, struct npt_d3d11_buffer *b)
+npt_defer_bind_vertex(struct npt_d3d11_context_aux *c, unsigned slot, struct npt_d3d11_buffer *b)
 {
    c->vb[slot] = b;
    if (b)
@@ -688,10 +763,15 @@ npt_defer_bind_vertex(struct npt_defer_ctx *c, unsigned slot, struct npt_d3d11_b
 static void
 npt_defer_buffer_destroyed(void *buffer)
 {
-   for (unsigned i = 0; i < NPT_DEFER_MAX_CTX; i++) {
-      struct npt_defer_ctx *c = &npt_defer_ctxs[i];
-      if (!c->self)
-         continue;
+   struct npt_d3d11_buffer_aux *baux =
+      npt_d3d11_buffer_get_aux((struct npt_d3d11_buffer *)buffer);
+   npt_ctx_state_take();
+   if (baux && baux->in_pend_list) {
+      list_delinit(&baux->pend_head);
+      baux->in_pend_list = false;
+   }
+   list_for_each_entry(struct npt_d3d11_context_aux, c, &npt_ctx_aux_list,
+                       ctx_list_head) {
       for (uint32_t mask = c->vb_bound; mask;) {
          unsigned k = npt_defer_next_slot(&mask);
          if ((void *)c->vb[k] == buffer)
@@ -700,6 +780,7 @@ npt_defer_buffer_destroyed(void *buffer)
       if ((void *)c->ib == buffer)
          c->ib = NULL;
    }
+   npt_ctx_state_give();
 }
 
 static struct npt_d3d11_buffer *
@@ -709,9 +790,64 @@ npt_defer_pending(struct npt_d3d11_buffer *b)
    return aux && aux->defer == 1 && aux->defer_sync.pend_dirty ? b : NULL;
 }
 
+static void
+npt_defer_flush_all_pending(void *self)
+{
+   struct npt_device *dev = npt_com_self_device(self);
+   struct npt_defer_batch batch;
+   batch.self = self;
+   batch.count = 0;
+   batch.immediate = true;
+
+   for (;;) {
+      struct npt_d3d11_buffer *b = NULL;
+      npt_ctx_state_take();
+      list_for_each_entry(struct npt_d3d11_buffer_aux, baux,
+                          &npt_defer_pend_list, pend_head) {
+         if (baux->com && baux->com->base.device == dev &&
+             atomic_load_explicit(&baux->com->base.pub_ref,
+                                  memory_order_acquire) > 0) {
+            list_delinit(&baux->pend_head);
+            baux->in_pend_list = false;
+            b = (struct npt_d3d11_buffer *)baux->com;
+            npt_com_hold(b);
+            break;
+         }
+      }
+      npt_ctx_state_give();
+      if (!b)
+         break;
+      if (npt_defer_pending(b))
+         npt_defer_ship_all(&batch, b);
+      npt_com_unhold(b);
+   }
+}
+
+static void
+npt_defer_invalidate_dst_buffer(void *self, ID3D11Resource *dst)
+{
+   struct npt_d3d11_buffer *b = npt_d3d11_buffer_cast(dst);
+   if (!b)
+      return;
+   if (npt_defer_pending(b)) {
+      struct npt_defer_batch batch;
+      batch.self = self;
+      batch.count = 0;
+      batch.immediate = true;
+      npt_defer_ship_all(&batch, b);
+   }
+   struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
+   if (aux) {
+      aux->defer = 0;
+      aux->index_size = 0;
+      npt_defer_tracker_on_map(&aux->defer_sync, true);
+      npt_defer_pend_list_remove(aux);
+   }
+}
+
 /* Ships whole every pending buffer bound to the input assembler. */
 static void
-npt_defer_ship_bound_all(struct npt_defer_batch *batch, struct npt_defer_ctx *c, uint32_t pending)
+npt_defer_ship_bound_all(struct npt_defer_batch *batch, struct npt_d3d11_context_aux *c, uint32_t pending)
 {
    while (pending)
       npt_defer_ship_all(batch, c->vb[npt_defer_next_slot(&pending)]);
@@ -720,52 +856,52 @@ npt_defer_ship_bound_all(struct npt_defer_batch *batch, struct npt_defer_ctx *c,
 }
 
 static void
-npt_defer_ship_vertices(struct npt_defer_batch *batch, struct npt_defer_ctx *c, uint32_t pending, uint64_t first, uint64_t count)
+npt_defer_ship_vertices(struct npt_defer_batch *batch, struct npt_d3d11_context_aux *c,
+                        uint32_t pending, uint64_t first, uint64_t count,
+                        bool record_exact_vertices)
 {
    while (pending) {
       unsigned i = npt_defer_next_slot(&pending);
       struct npt_d3d11_buffer *b = c->vb[i];
       const uint64_t stride = c->vb_stride[i], off = c->vb_offset[i];
+      const bool need_vert = count &&
+         npt_defer_slot_needs_vertices(c->il_known, c->per_vertex_slots, i);
+      const bool need_inst0 =
+         npt_defer_slot_needs_instance0(c->il_known, c->has_instanced_elements,
+                                        c->instanced_slots, need_vert, i,
+                                        first, count);
       if (!stride) {
-         npt_defer_ship_all(batch, b);
+         if (need_vert || need_inst0)
+            npt_defer_ship_all(batch, b);
          continue;
       }
-      if (npt_defer_slot_needs_instance0(c->il_known, c->has_instanced_elements,
-                                          c->instanced_slots, i, first, count))
-         npt_defer_ship(batch, b, off, off + stride);
-      if (count)
-         npt_defer_ship(batch, b, off + first * stride, off + (first + count) * stride);
+      if (need_inst0)
+         npt_defer_ship(batch, b, off, off + stride, true);
+      if (need_vert)
+         npt_defer_ship(batch, b, off + first * stride, off + (first + count) * stride,
+                        record_exact_vertices);
    }
 }
 
-static inline __attribute__((always_inline)) void
+static inline __attribute__((always_inline)) bool
 npt_defer_bounds(const uint8_t *p, UINT count, uint32_t isz, uint32_t *vmin, uint32_t *vmax)
 {
-   uint32_t mn = UINT32_MAX, mx = 0;
-   if (isz == 2) {
-      const uint16_t *ix = (const uint16_t *)p;
-      for (UINT k = 0; k < count; k++) { if (ix[k] < mn) mn = ix[k]; if (ix[k] > mx) mx = ix[k]; }
-   } else {
-      const uint32_t *ix = (const uint32_t *)p;
-      for (UINT k = 0; k < count; k++) { if (ix[k] < mn) mn = ix[k]; if (ix[k] > mx) mx = ix[k]; }
-   }
-   *vmin = mn;
-   *vmax = mx;
+   return npt_defer_scan_indices(p, count, isz, vmin, vmax);
 }
 
 #if defined(__x86_64__) && defined(__GNUC__)
 /* Packed unsigned min/max translate directly on Apple Silicon. Keep the
  * rest of the DLL at its baseline ISA, including the short scalar tails. */
-static __attribute__((target("sse4.1"), noinline)) void
+static __attribute__((target("sse4.1"), noinline)) bool
 npt_defer_bounds_sse41(const uint8_t *p, UINT count, uint32_t isz, uint32_t *vmin, uint32_t *vmax)
 {
-   npt_defer_bounds(p, count, isz, vmin, vmax);
+   return npt_defer_scan_indices(p, count, isz, vmin, vmax);
 }
 #endif
 
 /* Ships the index range of an indexed draw and returns the vertex range it references (false: unknown). */
 static bool
-npt_defer_index_range(struct npt_defer_batch *batch, struct npt_defer_ctx *c, UINT count, UINT start,
+npt_defer_index_range(struct npt_defer_batch *batch, struct npt_d3d11_context_aux *c, UINT count, UINT start,
                       bool need_bounds, uint32_t *vmin, uint32_t *vmax)
 {
    if (!c->ib || !count)
@@ -779,10 +915,12 @@ npt_defer_index_range(struct npt_defer_batch *batch, struct npt_defer_ctx *c, UI
    const uint64_t lo = (uint64_t)c->ib_offset + (uint64_t)start * isz, hi = lo + (uint64_t)count * isz;
    if (hi > npt_d3d11_buffer_get_byte_width(c->ib))
       return false;
-   npt_defer_ship(batch, c->ib, lo, hi);
+   npt_defer_ship(batch, c->ib, lo, hi, true);
    /* An index-only update still needs the upload, but no vertex bounds. */
    if (!need_bounds)
       return true;
+   if ((lo % isz) != 0)
+      return false;
    /* Repeated passes over the same mesh need the same bounds. The base
     * vertex is applied by the caller and may differ between draws. */
    if (aux->index_size == isz && aux->index_offset == lo && aux->index_count == count) {
@@ -793,13 +931,16 @@ npt_defer_index_range(struct npt_defer_batch *batch, struct npt_defer_ctx *c, UI
    const uint8_t *p = npt_d3d11_buffer_slot_ptr(c->ib, npt_d3d11_buffer_get_current_slot(c->ib));
    if (!p)
       return false;
-   uint32_t mn, mx;
+   uint32_t mn = 0, mx = 0;
+   bool ok;
 #if defined(__x86_64__) && defined(__GNUC__)
    if (npt_defer_sse41)
-      npt_defer_bounds_sse41(p + lo, count, isz, &mn, &mx);
+      ok = npt_defer_bounds_sse41(p + lo, count, isz, &mn, &mx);
    else
 #endif
-      npt_defer_bounds(p + lo, count, isz, &mn, &mx);
+      ok = npt_defer_bounds(p + lo, count, isz, &mn, &mx);
+   if (!ok)
+      return false;
    aux->index_offset = (uint32_t)lo;
    aux->index_count = count;
    aux->index_size = (uint8_t)isz;
@@ -812,9 +953,17 @@ static void
 npt_defer_before_draw(void *self, bool indexed, UINT count, UINT start, INT base,
                       UINT instance_count, UINT start_instance, bool allow_bounded)
 {
-   struct npt_defer_ctx *c = npt_defer_ctx_get(self, false);
-   if (!c)
+   struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
+   if (!c || !npt_defer_ctx_is_immediate(self, c))
       return;
+   npt_ctx_state_take();
+   if (npt_ia_writer && npt_ia_writer != c)
+      c->ia_bindings_unknown = true;
+   npt_ctx_state_give();
+   if (c->ia_bindings_unknown) {
+      npt_defer_flush_all_pending(self);
+      return;
+   }
    const bool bounded = allow_bounded &&
       npt_defer_draw_is_bounded(c->il_known, c->has_instanced_elements,
                                 instance_count, start_instance);
@@ -836,29 +985,39 @@ npt_defer_before_draw(void *self, bool indexed, UINT count, UINT start, INT base
    if (bounded && !indexed && !start && !(pending & (pending - 1))) {
       const unsigned i = npt_defer_next_slot(&pending);
       const uint64_t stride = c->vb_stride[i], off = c->vb_offset[i];
+      const bool need_vert = count &&
+         npt_defer_slot_needs_vertices(c->il_known, c->per_vertex_slots, i);
+      const bool need_inst0 =
+         npt_defer_slot_needs_instance0(c->il_known, c->has_instanced_elements,
+                                        c->instanced_slots, need_vert, i, 0, 0);
       batch.immediate = true;
-      if (!stride)
-         npt_defer_ship_all(&batch, c->vb[i]);
-      else if (count)
-         npt_defer_ship(&batch, c->vb[i], off, off + count * stride);
-      else if (npt_defer_slot_needs_instance0(c->il_known, c->has_instanced_elements,
-                                              c->instanced_slots, i, 0, 0))
-         npt_defer_ship(&batch, c->vb[i], off, off + stride);
+      if (!stride) {
+         if (need_vert || need_inst0)
+            npt_defer_ship_all(&batch, c->vb[i]);
+      } else if (need_vert) {
+         npt_defer_ship(&batch, c->vb[i], off, off + count * stride, true);
+      } else if (need_inst0) {
+         npt_defer_ship(&batch, c->vb[i], off, off + stride, true);
+      }
       return;
    }
    batch.immediate = !npt_defer_batch_enabled || !pending;
    if (!bounded) {
       npt_defer_ship_bound_all(&batch, c, pending);
    } else if (!indexed) {
-      npt_defer_ship_vertices(&batch, c, pending, start, count);
+      npt_defer_ship_vertices(&batch, c, pending, start, count, true);
    } else {
-      uint32_t vmin, vmax;
+      uint32_t vmin = 0, vmax = 0;
       const bool need_bounds = pending || base < 0;
       const bool valid = npt_defer_index_range(&batch, c, count, start, need_bounds, &vmin, &vmax);
-      if (!valid || (need_bounds && (int64_t)base + vmin < 0))
+      if (!valid ||
+          (need_bounds &&
+           ((int64_t)base + vmin < 0 ||
+            (int64_t)base + vmax > (int64_t)UINT32_MAX)))
          npt_defer_ship_bound_all(&batch, c, pending);
       else if (need_bounds)
-         npt_defer_ship_vertices(&batch, c, pending, (int64_t)base + vmin, (uint64_t)vmax - vmin + 1);
+         npt_defer_ship_vertices(&batch, c, pending, (int64_t)base + vmin,
+                                 (uint64_t)vmax - vmin + 1, false);
    }
    npt_defer_flush_batch(&batch);
 }
@@ -883,10 +1042,16 @@ ctx_Map_buffer(void *self, struct npt_d3d11_buffer *b, UINT Subresource,
    if (MapType == D3D11_MAP_WRITE_DISCARD ||
        MapType == D3D11_MAP_WRITE_NO_OVERWRITE) {
       const uint32_t flags = npt_d3d11_map_to_access_flags(MapType);
-      if (npt_defer_buffer(self, b))
-         npt_defer_tracker_on_map(&aux->defer_sync, MapType == D3D11_MAP_WRITE_DISCARD);
-      if (MapType == D3D11_MAP_WRITE_DISCARD)
+      npt_defer_tracker_sync_epoch(
+         &aux->defer_sync,
+         atomic_load_explicit(&npt_defer_sync_epoch, memory_order_acquire));
+      if (MapType == D3D11_MAP_WRITE_DISCARD) {
+         npt_defer_tracker_on_map(&aux->defer_sync, true);
+         npt_defer_pend_list_remove(aux);
          npt_d3d11_buffer_rotate_slot(b);
+      } else if (npt_defer_buffer(self, b)) {
+         npt_defer_tracker_on_map(&aux->defer_sync, false);
+      }
       const uint32_t byte_width = npt_d3d11_buffer_get_byte_width(b);
       pMappedResource->pData =
          npt_d3d11_buffer_slot_ptr(b, npt_d3d11_buffer_get_current_slot(b));
@@ -913,8 +1078,13 @@ ctx_Map_buffer(void *self, struct npt_d3d11_buffer *b, UINT Subresource,
    if (NPT_FAILED(hr))
       return hr;
 
-   if (aux && aux->defer == 1)
+   if (aux) {
+      npt_defer_tracker_sync_epoch(
+         &aux->defer_sync,
+         atomic_load_explicit(&npt_defer_sync_epoch, memory_order_acquire));
       npt_defer_tracker_on_map(&aux->defer_sync, true);
+      npt_defer_pend_list_remove(aux);
+   }
    /* access_flags=0 => Unmap reuses sync-MAP map_state. */
    npt_d3d11_buffer_set_current_slot(b, 0);
    pMappedResource->pData = npt_d3d11_buffer_slot_ptr(b, 0);
@@ -1028,6 +1198,7 @@ ctx_Unmap_buffer(void *self, struct npt_d3d11_buffer *b, UINT Subresource)
    if (access_flags && npt_defer_buffer(self, b)) {
       struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
       npt_defer_tracker_on_unmap(&aux->defer_sync, (access_flags & NPT_MAP_ACCESS_DISCARD) != 0);
+      npt_defer_pend_list_add(aux);
       npt_d3d11_buffer_set_is_mapped(b, false);
       npt_d3d11_buffer_set_last_map_access_flags(b, 0);
       return;
@@ -1153,6 +1324,7 @@ ctx_CopySubresourceRegion_override(void *self, ID3D11Resource *pDstResource, UIN
    }
    ctx_flush_mapped_source(self, pSrcResource);
    ctx_flush_mapped_source(self, pDstResource);
+   npt_defer_invalidate_dst_buffer(self, pDstResource);
    npt_id3d11devicecontext_default_CopySubresourceRegion(self, pDstResource, DstSubresource, DstX, DstY, DstZ,
                                                          pSrcResource, SrcSubresource, pSrcBox);
 }
@@ -1164,6 +1336,7 @@ ctx_CopySubresourceRegion1_override(void *self, ID3D11Resource *pDstResource, UI
 {
    ctx_flush_mapped_source(self, pSrcResource);
    ctx_flush_mapped_source(self, pDstResource);
+   npt_defer_invalidate_dst_buffer(self, pDstResource);
    npt_id3d11devicecontext1_default_CopySubresourceRegion1(self, pDstResource, DstSubresource, DstX, DstY, DstZ,
                                                            pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
 }
@@ -1187,18 +1360,31 @@ ctx_CopyResource_override(void *self, ID3D11Resource *pDstResource, ID3D11Resour
    }
    ctx_flush_mapped_source(self, pSrcResource);
    ctx_flush_mapped_source(self, pDstResource);
+   npt_defer_invalidate_dst_buffer(self, pDstResource);
    npt_id3d11devicecontext_default_CopyResource(self, pDstResource, pSrcResource);
+}
+
+static void
+npt_ia_note_writer(struct npt_d3d11_context_aux *c)
+{
+   npt_ctx_state_take();
+   if (npt_ia_writer && npt_ia_writer != c)
+      c->ia_bindings_unknown = true;
+   npt_ia_writer = c;
+   npt_ctx_state_give();
 }
 
 static void NPT_STDMETHODCALLTYPE
 ctx_IASetInputLayout_override(void *self, ID3D11InputLayout *pInputLayout)
 {
-   struct npt_defer_ctx *c = npt_defer_enabled() ? npt_defer_ctx_get(self, true) : NULL;
-   if (c) {
+   struct npt_d3d11_context_aux *c = npt_defer_enabled() ? npt_defer_ctx_get(self) : NULL;
+   if (c && npt_defer_ctx_is_immediate(self, c)) {
+      npt_ia_note_writer(c);
       if (!pInputLayout) {
          c->il_known = true;
          c->has_instanced_elements = false;
          c->instanced_slots = 0;
+         c->per_vertex_slots = 0;
       } else {
          struct npt_d3d11_input_layout_aux *la =
             npt_com_family_aux(pInputLayout, npt_input_layout_aux_destroy);
@@ -1206,10 +1392,12 @@ ctx_IASetInputLayout_override(void *self, ID3D11InputLayout *pInputLayout)
             c->il_known = true;
             c->has_instanced_elements = la->has_instanced_elements;
             c->instanced_slots = la->instanced_slots;
+            c->per_vertex_slots = la->per_vertex_slots;
          } else {
             c->il_known = false;
             c->has_instanced_elements = true;
             c->instanced_slots = ~0u;
+            c->per_vertex_slots = ~0u;
          }
       }
    }
@@ -1220,14 +1408,16 @@ static void NPT_STDMETHODCALLTYPE
 ctx_IASetVertexBuffers_override(void *self, UINT StartSlot, UINT NumBuffers, ID3D11Buffer **ppVertexBuffers,
                                 const UINT *pStrides, const UINT *pOffsets)
 {
-   struct npt_defer_ctx *c = npt_defer_enabled() ? npt_defer_ctx_get(self, true) : NULL;
-   if (c)
+   struct npt_d3d11_context_aux *c = npt_defer_enabled() ? npt_defer_ctx_get(self) : NULL;
+   if (c && npt_defer_ctx_is_immediate(self, c)) {
+      npt_ia_note_writer(c);
       for (UINT i = 0; i < NumBuffers && StartSlot + i < NPT_DEFER_VB_SLOTS; i++) {
          struct npt_d3d11_buffer *b = ppVertexBuffers ? npt_d3d11_buffer_cast(ppVertexBuffers[i]) : NULL;
          npt_defer_bind_vertex(c, StartSlot + i, b);
          c->vb_stride[StartSlot + i] = pStrides ? pStrides[i] : 0;
          c->vb_offset[StartSlot + i] = pOffsets ? pOffsets[i] : 0;
       }
+   }
    npt_id3d11devicecontext_default_IASetVertexBuffers(self, StartSlot, NumBuffers, ppVertexBuffers,
                                                       pStrides, pOffsets);
 }
@@ -1235,8 +1425,9 @@ ctx_IASetVertexBuffers_override(void *self, UINT StartSlot, UINT NumBuffers, ID3
 static void NPT_STDMETHODCALLTYPE
 ctx_IASetIndexBuffer_override(void *self, ID3D11Buffer *pIndexBuffer, DXGI_FORMAT Format, UINT Offset)
 {
-   struct npt_defer_ctx *c = npt_defer_enabled() ? npt_defer_ctx_get(self, true) : NULL;
-   if (c) {
+   struct npt_d3d11_context_aux *c = npt_defer_enabled() ? npt_defer_ctx_get(self) : NULL;
+   if (c && npt_defer_ctx_is_immediate(self, c)) {
+      npt_ia_note_writer(c);
       c->ib = npt_d3d11_buffer_cast(pIndexBuffer);
       c->ib_format = Format;
       c->ib_offset = Offset;
@@ -1247,7 +1438,7 @@ ctx_IASetIndexBuffer_override(void *self, ID3D11Buffer *pIndexBuffer, DXGI_FORMA
 static void NPT_STDMETHODCALLTYPE
 ctx_ClearState_override(void *self)
 {
-   npt_defer_reset_bindings(self, true);
+   npt_defer_reset_bindings(self, true, false);
    npt_ctx_record_cleared(self);
    npt_id3d11devicecontext_default_ClearState(self);
 }
@@ -1419,6 +1610,7 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
    uint64_t byte_size = 0;   /* ring reservation; what the host may consume */
    uint64_t copy_size = 0;   /* what D3D guarantees readable at pSrcData */
 
+   npt_defer_invalidate_dst_buffer(self, pDstResource);
    struct npt_d3d11_buffer *b = npt_d3d11_buffer_cast(pDstResource);
    if (b) {
       byte_size = pDstBox ? (pDstBox->right - pDstBox->left)
@@ -1571,15 +1763,20 @@ ctx_GetData_override(void *self, ID3D11Asynchronous *pAsync, void *pData,
                            DataSize : aux->query_data_size;
          memcpy(pData, slot->result, copy);
       }
+      npt_defer_on_gpu_sync();
       return NPT_S_OK;
    }
 
    /* A game spinning on GetData would read the clock (a system call) at
     * every poll: one in 16 is enough to notice the wait. */
    if ((++aux->empty_polls & 15) == 0 &&
-       npt_profile_now_ns() - aux->end_ns > NPT_QUERY_LOCAL_WAIT_NS)
-      return npt_id3d11devicecontext_default_GetData(self, pAsync, pData,
-                                                     DataSize, GetDataFlags);
+       npt_profile_now_ns() - aux->end_ns > NPT_QUERY_LOCAL_WAIT_NS) {
+      HRESULT hr = npt_id3d11devicecontext_default_GetData(self, pAsync, pData,
+                                                           DataSize, GetDataFlags);
+      if (hr == NPT_S_OK)
+         npt_defer_on_gpu_sync();
+      return hr;
+   }
 
    /* Without DONOTFLUSH, D3D11 flushes so the query can complete: once
     * per cycle is enough, the poll publishes the result. */
@@ -1593,6 +1790,31 @@ ctx_GetData_override(void *self, ID3D11Asynchronous *pAsync, void *pData,
 
 /* CopyFlags hints (DISCARD, NO_OVERWRITE) are advisory in the host
  * D3D library and lost on the wire either way. */
+static void NPT_STDMETHODCALLTYPE
+ctx_CopyStructureCount_override(void *self, ID3D11Buffer *pDstBuffer,
+                                UINT DstAlignedByteOffset,
+                                ID3D11UnorderedAccessView *pSrcView)
+{
+   npt_defer_invalidate_dst_buffer(self, (ID3D11Resource *)pDstBuffer);
+   npt_id3d11devicecontext_default_CopyStructureCount(self, pDstBuffer,
+                                                      DstAlignedByteOffset,
+                                                      pSrcView);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_Flush_override(void *self)
+{
+   npt_defer_on_gpu_sync();
+   npt_id3d11devicecontext_default_Flush(self);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx3_Flush1_override(void *self, D3D11_CONTEXT_TYPE ContextType, HANDLE hEvent)
+{
+   npt_defer_on_gpu_sync();
+   npt_id3d11devicecontext3_default_Flush1(self, ContextType, hEvent);
+}
+
 static void NPT_STDMETHODCALLTYPE
 ctx_UpdateSubresource1_override(void *self, ID3D11Resource *pDstResource,
                                 UINT DstSubresource, const D3D11_BOX *pDstBox,
@@ -1714,6 +1936,12 @@ npt_overrides_d3d11_context_init(void)
                                                ctx_UpdateSubresource_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT1(UpdateSubresource1,
                                                ctx_UpdateSubresource1_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT (CopyStructureCount,
+                                               ctx_CopyStructureCount_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT (Flush,
+                                               ctx_Flush_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT3(Flush1,
+                                               ctx3_Flush1_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(End,     ctx_End_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(GetData, ctx_GetData_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMGetRenderTargets,

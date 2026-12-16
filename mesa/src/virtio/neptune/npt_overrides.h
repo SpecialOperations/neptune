@@ -15,6 +15,7 @@
 
 void npt_overrides_d3d11_device_init(void);
 void npt_overrides_d3d11_context_init(void);
+void npt_defer_on_gpu_sync(void);
 void npt_overrides_d3d11_buffer_init(void);
 void npt_overrides_d3d11_texture_init(void);
 void npt_overrides_d3d11_view_init(void);

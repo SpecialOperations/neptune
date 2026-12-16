@@ -35,6 +35,7 @@ struct npt_defer_tracker {
    uint8_t epoch_count;
    bool pend_dirty;
    bool pend_discard;
+   uint64_t exact_epoch;
 };
 
 struct npt_defer_batch_entry {
@@ -120,6 +121,15 @@ npt_defer_spans_insert(struct npt_defer_span *spans, uint8_t *count,
 }
 
 static inline void
+npt_defer_tracker_sync_epoch(struct npt_defer_tracker *t, uint64_t current_epoch)
+{
+   if (t->exact_epoch != current_epoch) {
+      t->exact_count = 0;
+      t->exact_epoch = current_epoch;
+   }
+}
+
+static inline void
 npt_defer_tracker_on_map(struct npt_defer_tracker *t, bool is_discard)
 {
    if (is_discard) {
@@ -159,6 +169,7 @@ npt_defer_tracker_on_submit_failed(struct npt_defer_tracker *t,
 static inline bool
 npt_defer_tracker_plan_ship(struct npt_defer_tracker *t, uint32_t width,
                             uint64_t req_lo, uint64_t req_hi,
+                            bool record_exact,
                             uint32_t *out_req_lo, uint32_t *out_req_hi,
                             uint32_t *out_ship_lo, uint32_t *out_ship_hi,
                             bool *out_discard, bool *out_skipped)
@@ -176,7 +187,8 @@ npt_defer_tracker_plan_ship(struct npt_defer_tracker *t, uint32_t width,
 
    if (!t->pend_discard &&
        npt_defer_spans_contains(t->epoch, t->epoch_count, lo, hi)) {
-      npt_defer_spans_insert(t->exact, &t->exact_count, lo, hi);
+      if (record_exact)
+         npt_defer_spans_insert(t->exact, &t->exact_count, lo, hi);
       *out_skipped = true;
       return false;
    }
@@ -195,7 +207,8 @@ npt_defer_tracker_plan_ship(struct npt_defer_tracker *t, uint32_t width,
             ship_hi = s->lo;
       }
       if (ship_lo >= ship_hi) {
-         npt_defer_spans_insert(t->exact, &t->exact_count, lo, hi);
+         if (record_exact)
+            npt_defer_spans_insert(t->exact, &t->exact_count, lo, hi);
          *out_skipped = true;
          return false;
       }
@@ -234,10 +247,12 @@ npt_defer_tracker_plan_ship(struct npt_defer_tracker *t, uint32_t width,
 static inline void
 npt_defer_tracker_commit_ship(struct npt_defer_tracker *t, uint32_t width,
                               uint32_t req_lo, uint32_t req_hi,
-                              uint32_t ship_lo, uint32_t ship_hi)
+                              uint32_t ship_lo, uint32_t ship_hi,
+                              bool record_exact)
 {
    t->pend_discard = false;
-   npt_defer_spans_insert(t->exact, &t->exact_count, req_lo, req_hi);
+   if (record_exact)
+      npt_defer_spans_insert(t->exact, &t->exact_count, req_lo, req_hi);
    npt_defer_spans_insert(t->epoch, &t->epoch_count, ship_lo, ship_hi);
    if (t->epoch_count == 1 && t->epoch[0].lo == 0 && t->epoch[0].hi == width)
       t->pend_dirty = false;
@@ -315,16 +330,64 @@ npt_defer_batch_coalesce(struct npt_defer_batch_entry *entries, unsigned *count,
 }
 
 static inline bool
+npt_defer_scan_indices(const void *p, uint32_t count, uint32_t isz,
+                       uint32_t *vmin, uint32_t *vmax)
+{
+   if (!p || !count)
+      return false;
+
+   uint32_t mn = UINT32_MAX, mx = 0;
+   bool found = false;
+   if (isz == 2u) {
+      const uint16_t *ix = (const uint16_t *)p;
+      for (uint32_t k = 0; k < count; k++) {
+         const uint16_t v = ix[k];
+         if (v == 0xFFFFu)
+            continue;
+         found = true;
+         if (v < mn) mn = v;
+         if (v > mx) mx = v;
+      }
+   } else if (isz == 4u) {
+      const uint32_t *ix = (const uint32_t *)p;
+      for (uint32_t k = 0; k < count; k++) {
+         const uint32_t v = ix[k];
+         if (v == 0xFFFFFFFFu)
+            continue;
+         found = true;
+         if (v < mn) mn = v;
+         if (v > mx) mx = v;
+      }
+   } else {
+      return false;
+   }
+
+   if (!found)
+      return false;
+   *vmin = mn;
+   *vmax = mx;
+   return true;
+}
+
+static inline bool
+npt_defer_slot_needs_vertices(bool il_known, uint32_t per_vertex_slots,
+                              unsigned slot)
+{
+   if (!il_known || slot >= 32u)
+      return true;
+   return (per_vertex_slots & (1u << slot)) != 0;
+}
+
+static inline bool
 npt_defer_slot_needs_instance0(bool il_known, bool has_instanced_elements,
-                               uint32_t instanced_slots, unsigned slot,
+                               uint32_t instanced_slots,
+                               bool slot_ships_vertices, unsigned slot,
                                uint64_t first, uint64_t count)
 {
-   if (slot >= 32u)
-      return !count || first != 0;
-   if (il_known &&
+   if (slot < 32u && il_known &&
        (!has_instanced_elements || !(instanced_slots & (1u << slot))))
       return false;
-   return !count || first != 0;
+   return !slot_ships_vertices || !count || first != 0;
 }
 
 static inline bool

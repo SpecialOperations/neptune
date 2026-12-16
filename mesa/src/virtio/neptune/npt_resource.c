@@ -326,6 +326,8 @@ npt_d3d11_buffer_aux_init(struct npt_com_base *com,
    npt_d3d_map_ring_init(&aux->map_ring, com);
    com->aux_destroy = npt_d3d11_buffer_aux_destroy;
    aux->defer = -1;
+   list_inithead(&aux->pend_head);
+   aux->in_pend_list = false;
    (void)dev; (void)host_id;
 }
 

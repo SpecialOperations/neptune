@@ -113,6 +113,12 @@ dev_CreateBuffer_override(void *self,
                                         (struct npt_com_base *)self);
       if (b && pDesc)
          npt_d3d11_buffer_set_desc(b, pDesc);
+      if (b && pInitialData && pInitialData->pSysMem && pDesc &&
+          pDesc->ByteWidth > 0) {
+         struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
+         if (aux)
+            aux->defer = 0;
+      }
       if (ppBuffer) {
          *ppBuffer = (ID3D11Buffer *)b;
       } else if (b) {

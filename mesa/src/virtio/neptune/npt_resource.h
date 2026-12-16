@@ -22,6 +22,7 @@
 #include "npt_com.h"
 #include "npt_defer_sync.h"
 #include "npt_renderer.h"
+#include "util/list.h"
 
 struct npt_d3d11_buffer;
 struct npt_d3d11_texture;
@@ -301,6 +302,8 @@ struct npt_d3d11_buffer_aux {
     * defer: -1 not decided yet, 0 never deferred, 1 deferred. */
    int8_t defer;
    struct npt_defer_tracker defer_sync;
+   struct list_head pend_head;
+   bool in_pend_list;
    /* Bounds of the last indexed draw, valid until the next Map. */
    uint32_t index_offset, index_count, index_min, index_max;
    uint8_t index_size;

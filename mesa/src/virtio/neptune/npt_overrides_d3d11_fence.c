@@ -146,8 +146,11 @@ fence_GetCompletedValue_override(void *self)
    }
    /* Acquire pairs with the host's release-CAS.  Monotonic fences
     * mean any observed value is a valid lower bound. */
-   return atomic_load_explicit(&slot->completed_value,
-                               memory_order_acquire);
+   uint64_t val = atomic_load_explicit(&slot->completed_value,
+                                       memory_order_acquire);
+   if (val > 0)
+      npt_defer_on_gpu_sync();
+   return val;
 }
 
 static bool
@@ -200,6 +203,7 @@ fence_SetEventOnCompletion_override(void *self, UINT64 Value, HANDLE hEvent)
    if (slot && aux->base.registered &&
        atomic_load_explicit(&slot->completed_value,
                             memory_order_acquire) >= Value) {
+      npt_defer_on_gpu_sync();
       if (hEvent)
          SetEvent(hEvent);
       return NPT_S_OK;
@@ -210,6 +214,7 @@ fence_SetEventOnCompletion_override(void *self, UINT64 Value, HANDLE hEvent)
     * D3D12's).  Wait guest-side; never block the host ring. */
    if (!hEvent) {
       npt_event_block_until_value(dev, &fence_block_ops, self, Value);
+      npt_defer_on_gpu_sync();
       return NPT_S_OK;
    }
 

@@ -31,6 +31,7 @@
 #include "npt_env.h"
 #include "npt_profile.h"
 #include "npt_renderer.h"
+#include "npt_overrides.h"
 #include "npt_ring.h"
 #include "npt_shared_texture.h"
 #include "npt_swapchain_common.h"
@@ -275,6 +276,7 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
     * dmabuf directly: an unflushed frame would sit in the host D3D
     * command buffer forever.  Flush also submits the fence signal. */
    npt_async_ID3D11DeviceContext_Flush(ring, s->dc_id);
+   npt_defer_on_gpu_sync();
 
    if (!s->no_gpu_fence) {
       token = npt_gsc_make_token();
