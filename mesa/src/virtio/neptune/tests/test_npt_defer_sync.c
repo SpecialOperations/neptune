@@ -448,6 +448,84 @@ test_cas_pub_ref_acquire(void)
    pthread_join(th, NULL);
 }
 
+static void
+test_multi_device_ia_writer_isolation(void)
+{
+   struct npt_defer_ia_tracker tr;
+   memset(&tr, 0, sizeof(tr));
+
+   const void *dev_a = (const void *)0x1000;
+   const void *dev_b = (const void *)0x2000;
+   void *c1 = (void *)0xa001;
+   void *c2 = (void *)0xa002;
+   void *c3 = (void *)0xa003;
+   void *c1_alias = (void *)0xa011;
+   void *cb = (void *)0xb001;
+
+   bool u1 = false, u2 = false, u3 = false, u1_alias = false, ub = false;
+
+   /* 1. VRChat-style 3 D3D11 devices sharing one singleton npt_device. */
+   npt_defer_ia_note_writer(&tr, dev_a, 101, c1, &u1);
+   npt_defer_ia_note_writer(&tr, dev_a, 102, c2, &u2);
+   npt_defer_ia_note_writer(&tr, dev_a, 103, c3, &u3);
+   npt_defer_ia_check_draw(&tr, dev_a, 101, c1, &u1);
+   npt_defer_ia_check_draw(&tr, dev_a, 102, c2, &u2);
+   npt_defer_ia_check_draw(&tr, dev_a, 103, c3, &u3);
+   assert(!u1 && !u2 && !u3);
+
+   /* 2. Distinct npt_device with the same d3d11_dev_id is also isolated. */
+   npt_defer_ia_note_writer(&tr, dev_b, 101, cb, &ub);
+   npt_defer_ia_check_draw(&tr, dev_b, 101, cb, &ub);
+   npt_defer_ia_check_draw(&tr, dev_a, 101, c1, &u1);
+   assert(!ub && !u1);
+
+   /* 3. Two contexts on the same (dev_a, 101) alias only that device. */
+   npt_defer_ia_note_writer(&tr, dev_a, 101, c1_alias, &u1_alias);
+   assert(u1_alias);
+   npt_defer_ia_check_draw(&tr, dev_a, 101, c1, &u1);
+   assert(u1);
+   npt_defer_ia_check_draw(&tr, dev_a, 102, c2, &u2);
+   npt_defer_ia_check_draw(&tr, dev_a, 103, c3, &u3);
+   npt_defer_ia_check_draw(&tr, dev_b, 101, cb, &ub);
+   assert(!u2 && !u3 && !ub);
+
+   /* 4. ClearState restores tracking; SwapDeviceContextState marks unknown. */
+   npt_defer_ia_reset(&tr, dev_a, 101, c1, false, &u1);
+   assert(!u1);
+   npt_defer_ia_check_draw(&tr, dev_a, 101, c1, &u1);
+   assert(!u1);
+   npt_defer_ia_reset(&tr, dev_a, 101, c1, true, &u1);
+   assert(u1);
+
+   /* 5. on_ctx_destroy clears writer & marks aliased; on_device_destroy frees slot. */
+   npt_defer_ia_on_ctx_destroy(&tr, dev_a, 102, c2);
+   bool u2_new = false;
+   void *c2_new = (void *)0xa022;
+   npt_defer_ia_check_draw(&tr, dev_a, 102, c2_new, &u2_new);
+   assert(u2_new);
+   npt_defer_ia_on_device_destroy(&tr, dev_a, 102);
+
+   for (uint64_t k = 0; k < 100; k++) {
+      bool uk = false;
+      void *ck = (void *)(uintptr_t)(0xc000u + k);
+      npt_defer_ia_note_writer(&tr, dev_a, 1000u + k, ck, &uk);
+      assert(!uk);
+      npt_defer_ia_on_ctx_destroy(&tr, dev_a, 1000u + k, ck);
+      npt_defer_ia_on_device_destroy(&tr, dev_a, 1000u + k);
+   }
+   assert(!tr.overflow);
+
+   /* 6. Wildcard d3d11_dev_id == 0 conservatively aliases only its own dev. */
+   bool uw = false;
+   void *cw = (void *)0xd001;
+   npt_defer_ia_note_writer(&tr, dev_a, 0, cw, &uw);
+   assert(uw);
+   npt_defer_ia_check_draw(&tr, dev_a, 103, c3, &u3);
+   assert(u3);
+   npt_defer_ia_check_draw(&tr, dev_b, 101, cb, &ub);
+   assert(!ub);
+}
+
 int
 main(void)
 {
@@ -458,6 +536,7 @@ main(void)
    test_instancing_elision();
    test_span_coalescing();
    test_cas_pub_ref_acquire();
+   test_multi_device_ia_writer_isolation();
    printf("test_npt_defer_sync: PASS\n");
    return 0;
 }

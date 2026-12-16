@@ -29,6 +29,9 @@ struct npt_d3d11_device_aux {
    void *cached_imm_ctx;
    /* 0..3; ignored when cached_imm_ctx == NULL. */
    int cached_imm_ctx_tier;
+   struct npt_device *dev;
+   uint64_t d3d11_dev_id;
+   _Atomic bool ia_id_exported;
 };
 
 static void npt_d3d11_device_aux_init(struct npt_com_base *com,
@@ -491,12 +494,29 @@ static void
 npt_d3d11_device_aux_destroy(void *aux_raw)
 {
    struct npt_d3d11_device_aux *aux = aux_raw;
+   struct npt_device *dev = aux->dev;
+   const uint64_t dev_id = aux->d3d11_dev_id;
+   const bool exported = atomic_load_explicit(&aux->ia_id_exported,
+                                              memory_order_acquire);
    void *cached = aux->cached_imm_ctx;
    aux->cached_imm_ctx = NULL;
    mtx_destroy(&aux->cache_mutex);
    if (cached)
       npt_com_default_release(cached);
+   if (exported && dev_id)
+      npt_defer_on_d3d11_device_destroyed(dev, dev_id);
    free(aux);
+}
+
+uint64_t
+npt_d3d11_device_get_id(void *d3d11_device)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(d3d11_device, npt_d3d11_device_aux_destroy);
+   if (!aux || !aux->d3d11_dev_id)
+      return 0;
+   atomic_store_explicit(&aux->ia_id_exported, true, memory_order_release);
+   return aux->d3d11_dev_id;
 }
 
 static void
@@ -508,7 +528,9 @@ npt_d3d11_device_aux_init(struct npt_com_base *com,
    mtx_init(&aux->cache_mutex, mtx_plain);
    aux->cached_imm_ctx = NULL;
    aux->cached_imm_ctx_tier = 0;
-   (void)dev; (void)host_id;
+   aux->dev = dev;
+   aux->d3d11_dev_id = com->base.parent ? 0 : host_id;
+   atomic_init(&aux->ia_id_exported, false);
 }
 
 /* All four tier signatures are ABI-identical (just **out type). */

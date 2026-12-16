@@ -15,9 +15,200 @@
 #include <stdint.h>
 #include <string.h>
 
-#define NPT_DEFER_MAX_SPANS    16u
-#define NPT_DEFER_COALESCE_GAP 4096u
-#define NPT_DEFER_BATCH_SIZE   8u
+#define NPT_DEFER_MAX_SPANS      16u
+#define NPT_DEFER_COALESCE_GAP   4096u
+#define NPT_DEFER_BATCH_SIZE     8u
+#define NPT_DEFER_MAX_IA_DEVICES 32u
+
+struct npt_defer_ia_slot {
+   const void *dev;
+   uint64_t d3d11_dev_id;
+   void *writer;
+   bool aliased;
+};
+
+struct npt_defer_ia_tracker {
+   struct npt_defer_ia_slot slots[NPT_DEFER_MAX_IA_DEVICES];
+   uint32_t count;
+   bool overflow;
+};
+
+static inline struct npt_defer_ia_slot *
+npt_defer_ia_find(struct npt_defer_ia_tracker *t,
+                  const void *dev, uint64_t d3d11_dev_id)
+{
+   for (uint32_t i = 0; i < t->count; i++) {
+      if (t->slots[i].dev == dev && t->slots[i].d3d11_dev_id == d3d11_dev_id)
+         return &t->slots[i];
+   }
+   return NULL;
+}
+
+static inline struct npt_defer_ia_slot *
+npt_defer_ia_alloc(struct npt_defer_ia_tracker *t,
+                   const void *dev, uint64_t d3d11_dev_id,
+                   void *writer, bool aliased)
+{
+   if (t->count >= NPT_DEFER_MAX_IA_DEVICES) {
+      t->overflow = true;
+      return NULL;
+   }
+   struct npt_defer_ia_slot *s = &t->slots[t->count++];
+   s->dev = dev;
+   s->d3d11_dev_id = d3d11_dev_id;
+   s->writer = writer;
+   s->aliased = aliased;
+   return s;
+}
+
+static inline void
+npt_defer_ia_note_writer(struct npt_defer_ia_tracker *t,
+                         const void *dev, uint64_t d3d11_dev_id,
+                         void *ctx, bool *ctx_unknown)
+{
+   if (t->overflow || !dev) {
+      *ctx_unknown = true;
+      return;
+   }
+   if (d3d11_dev_id == 0) {
+      for (uint32_t i = 0; i < t->count; i++) {
+         if (t->slots[i].dev == dev) {
+            t->slots[i].aliased = true;
+            t->slots[i].writer = NULL;
+         }
+      }
+      struct npt_defer_ia_slot *w = npt_defer_ia_find(t, dev, 0);
+      if (w) {
+         w->writer = ctx;
+         w->aliased = true;
+      } else {
+         (void)npt_defer_ia_alloc(t, dev, 0, ctx, true);
+      }
+      *ctx_unknown = true;
+      return;
+   }
+   if (npt_defer_ia_find(t, dev, 0)) {
+      *ctx_unknown = true;
+      return;
+   }
+   struct npt_defer_ia_slot *s = npt_defer_ia_find(t, dev, d3d11_dev_id);
+   if (!s) {
+      if (!npt_defer_ia_alloc(t, dev, d3d11_dev_id, ctx, false))
+         *ctx_unknown = true;
+      return;
+   }
+   if (s->aliased || (s->writer && s->writer != ctx)) {
+      s->aliased = true;
+      *ctx_unknown = true;
+   }
+   s->writer = ctx;
+}
+
+static inline void
+npt_defer_ia_check_draw(const struct npt_defer_ia_tracker *t,
+                        const void *dev, uint64_t d3d11_dev_id,
+                        const void *ctx, bool *ctx_unknown)
+{
+   if (*ctx_unknown)
+      return;
+   if (t->overflow || !dev || d3d11_dev_id == 0) {
+      *ctx_unknown = true;
+      return;
+   }
+   for (uint32_t i = 0; i < t->count; i++) {
+      if (t->slots[i].dev != dev)
+         continue;
+      if (t->slots[i].d3d11_dev_id == 0) {
+         *ctx_unknown = true;
+         return;
+      }
+      if (t->slots[i].d3d11_dev_id == d3d11_dev_id &&
+          (t->slots[i].aliased ||
+           (t->slots[i].writer && t->slots[i].writer != ctx))) {
+         *ctx_unknown = true;
+         return;
+      }
+   }
+}
+
+static inline void
+npt_defer_ia_reset(struct npt_defer_ia_tracker *t,
+                   const void *dev, uint64_t d3d11_dev_id,
+                   void *ctx, bool unknown, bool *ctx_unknown)
+{
+   if (t->overflow || !dev) {
+      *ctx_unknown = true;
+      return;
+   }
+   if (d3d11_dev_id == 0) {
+      for (uint32_t i = 0; i < t->count; i++) {
+         if (t->slots[i].dev == dev) {
+            t->slots[i].aliased = true;
+            t->slots[i].writer = NULL;
+         }
+      }
+      struct npt_defer_ia_slot *w = npt_defer_ia_find(t, dev, 0);
+      if (w) {
+         w->writer = unknown ? NULL : ctx;
+         w->aliased = true;
+      } else {
+         (void)npt_defer_ia_alloc(t, dev, 0, unknown ? NULL : ctx, true);
+      }
+      *ctx_unknown = true;
+      return;
+   }
+   if (npt_defer_ia_find(t, dev, 0)) {
+      *ctx_unknown = true;
+      return;
+   }
+   struct npt_defer_ia_slot *s = npt_defer_ia_find(t, dev, d3d11_dev_id);
+   if (unknown) {
+      *ctx_unknown = true;
+      if (s) {
+         s->writer = NULL;
+         s->aliased = true;
+      } else {
+         (void)npt_defer_ia_alloc(t, dev, d3d11_dev_id, NULL, true);
+      }
+   } else {
+      if (s) {
+         *ctx_unknown = false;
+         s->writer = ctx;
+         s->aliased = false;
+      } else {
+         s = npt_defer_ia_alloc(t, dev, d3d11_dev_id, ctx, false);
+         *ctx_unknown = (s == NULL);
+      }
+   }
+}
+
+static inline void
+npt_defer_ia_on_ctx_destroy(struct npt_defer_ia_tracker *t,
+                            const void *dev, uint64_t d3d11_dev_id,
+                            const void *ctx)
+{
+   if (!dev)
+      return;
+   struct npt_defer_ia_slot *s = npt_defer_ia_find(t, dev, d3d11_dev_id);
+   if (s && s->writer == ctx) {
+      s->writer = NULL;
+      s->aliased = true;
+   }
+}
+
+static inline void
+npt_defer_ia_on_device_destroy(struct npt_defer_ia_tracker *t,
+                               const void *dev, uint64_t d3d11_dev_id)
+{
+   if (!dev || d3d11_dev_id == 0)
+      return;
+   for (uint32_t i = 0; i < t->count; i++) {
+      if (t->slots[i].dev == dev && t->slots[i].d3d11_dev_id == d3d11_dev_id) {
+         t->slots[i] = t->slots[--t->count];
+         break;
+      }
+   }
+}
 
 static inline bool
 npt_defer_try_addref_pub(_Atomic uint32_t *pub_ref)

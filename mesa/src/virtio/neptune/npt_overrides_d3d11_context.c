@@ -127,6 +127,8 @@ struct npt_d3d11_context_aux {
    bool rs_known;
    UINT viewport_count;
    D3D11_VIEWPORT viewports[NPT_CTX_VIEWPORTS];
+   struct npt_device *dev;
+   uint64_t d3d11_dev_id;
    struct list_head ctx_list_head;
    int8_t immediate_state; /* -1 unknown, 0 deferred, 1 immediate */
    bool ia_bindings_unknown;
@@ -143,7 +145,8 @@ struct npt_d3d11_context_aux {
 };
 
 static atomic_flag npt_ctx_state_lock = ATOMIC_FLAG_INIT;
-static struct npt_d3d11_context_aux *npt_om_writer, *npt_rs_writer, *npt_ia_writer;
+static struct npt_d3d11_context_aux *npt_om_writer, *npt_rs_writer;
+static struct npt_defer_ia_tracker npt_defer_ia_tracker;
 static struct list_head npt_ctx_aux_list = { &npt_ctx_aux_list, &npt_ctx_aux_list };
 static struct list_head npt_defer_pend_list = { &npt_defer_pend_list, &npt_defer_pend_list };
 static _Atomic uint64_t npt_defer_sync_epoch = 1;
@@ -178,10 +181,11 @@ npt_ctx_aux_destroy(void *aux_raw)
       npt_om_writer = NULL;
    if (npt_rs_writer == aux)
       npt_rs_writer = NULL;
-   if (npt_ia_writer == aux)
-      npt_ia_writer = NULL;
-   if (aux)
+   if (aux) {
+      npt_defer_ia_on_ctx_destroy(&npt_defer_ia_tracker, aux->dev,
+                                  aux->d3d11_dev_id, aux);
       list_delinit(&aux->ctx_list_head);
+   }
    npt_ctx_state_give();
    if (aux) {
       npt_ctx_unhold_views(aux->rtv, NPT_CTX_RTV_SLOTS);
@@ -193,10 +197,12 @@ npt_ctx_aux_destroy(void *aux_raw)
 static void
 npt_ctx_aux_init(struct npt_com_base *com, struct npt_device *dev, uint64_t host_id)
 {
-   (void)dev; (void)host_id;
+   (void)host_id;
    struct npt_d3d11_context_aux *aux = com->aux;
    com->aux_destroy = npt_ctx_aux_destroy;
    if (aux) {
+      aux->dev = dev;
+      aux->d3d11_dev_id = npt_d3d11_device_get_id(com->base.parent);
       aux->immediate_state = -1;
       aux->has_instanced_elements = true;
       aux->instanced_slots = ~0u;
@@ -205,6 +211,15 @@ npt_ctx_aux_init(struct npt_com_base *com, struct npt_device *dev, uint64_t host
       list_addtail(&aux->ctx_list_head, &npt_ctx_aux_list);
       npt_ctx_state_give();
    }
+}
+
+void
+npt_defer_on_d3d11_device_destroyed(struct npt_device *dev,
+                                     uint64_t d3d11_dev_id)
+{
+   npt_ctx_state_take();
+   npt_defer_ia_on_device_destroy(&npt_defer_ia_tracker, dev, d3d11_dev_id);
+   npt_ctx_state_give();
 }
 
 /* known = false: this context changed its render targets in a way not mirrored here. */
@@ -577,6 +592,7 @@ npt_defer_reset_bindings(void *self, bool il_known, bool unknown)
    struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
    if (!c)
       return;
+   const bool is_imm = npt_defer_enabled() && npt_defer_ctx_is_immediate(self, c);
    memset(c->vb, 0, sizeof(c->vb));
    c->vb_bound = 0;
    c->ib = NULL;
@@ -586,7 +602,9 @@ npt_defer_reset_bindings(void *self, bool il_known, bool unknown)
    c->instanced_slots = il_known ? 0u : ~0u;
    c->per_vertex_slots = il_known ? 0u : ~0u;
    npt_ctx_state_take();
-   npt_ia_writer = unknown ? NULL : c;
+   if (is_imm)
+      npt_defer_ia_reset(&npt_defer_ia_tracker, c->dev, c->d3d11_dev_id, c,
+                         unknown, &c->ia_bindings_unknown);
    npt_ctx_state_give();
 }
 
@@ -793,7 +811,11 @@ npt_defer_pending(struct npt_d3d11_buffer *b)
 static void
 npt_defer_flush_all_pending(void *self)
 {
+   struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
+   if (!c || !npt_defer_ctx_is_immediate(self, c))
+      return;
    struct npt_device *dev = npt_com_self_device(self);
+   const uint64_t ctx_dev_id = c->d3d11_dev_id;
    struct npt_defer_batch batch;
    batch.self = self;
    batch.count = 0;
@@ -805,6 +827,9 @@ npt_defer_flush_all_pending(void *self)
       list_for_each_entry(struct npt_d3d11_buffer_aux, baux,
                           &npt_defer_pend_list, pend_head) {
          if (!baux->com || baux->com->base.device != dev)
+            continue;
+         if (ctx_dev_id && baux->d3d11_dev_id &&
+             baux->d3d11_dev_id != ctx_dev_id)
             continue;
          if (!npt_defer_try_addref_pub(&baux->com->base.pub_ref))
             continue;
@@ -956,8 +981,8 @@ npt_defer_before_draw(void *self, bool indexed, UINT count, UINT start, INT base
    if (!c || !npt_defer_ctx_is_immediate(self, c))
       return;
    npt_ctx_state_take();
-   if (npt_ia_writer && npt_ia_writer != c)
-      c->ia_bindings_unknown = true;
+   npt_defer_ia_check_draw(&npt_defer_ia_tracker, c->dev, c->d3d11_dev_id,
+                           c, &c->ia_bindings_unknown);
    npt_ctx_state_give();
    if (c->ia_bindings_unknown) {
       npt_defer_flush_all_pending(self);
@@ -1367,9 +1392,8 @@ static void
 npt_ia_note_writer(struct npt_d3d11_context_aux *c)
 {
    npt_ctx_state_take();
-   if (npt_ia_writer && npt_ia_writer != c)
-      c->ia_bindings_unknown = true;
-   npt_ia_writer = c;
+   npt_defer_ia_note_writer(&npt_defer_ia_tracker, c->dev, c->d3d11_dev_id,
+                            c, &c->ia_bindings_unknown);
    npt_ctx_state_give();
 }
 

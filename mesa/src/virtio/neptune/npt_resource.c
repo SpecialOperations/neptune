@@ -5,6 +5,7 @@
 
 #include "npt_com.h"
 #include "npt_device.h"
+#include "npt_overrides.h"
 #include "npt_renderer.h"
 #include "npt_resource.h"
 #include "npt_ring.h"
@@ -326,6 +327,7 @@ npt_d3d11_buffer_aux_init(struct npt_com_base *com,
    npt_d3d_map_ring_init(&aux->map_ring, com);
    com->aux_destroy = npt_d3d11_buffer_aux_destroy;
    aux->defer = -1;
+   aux->d3d11_dev_id = npt_d3d11_device_get_id(com->base.parent);
    list_inithead(&aux->pend_head);
    aux->in_pend_list = false;
    (void)dev; (void)host_id;

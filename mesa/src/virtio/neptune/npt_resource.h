@@ -302,6 +302,7 @@ struct npt_d3d11_buffer_aux {
     * defer: -1 not decided yet, 0 never deferred, 1 deferred. */
    int8_t defer;
    struct npt_defer_tracker defer_sync;
+   uint64_t d3d11_dev_id;
    struct list_head pend_head;
    bool in_pend_list;
    /* Bounds of the last indexed draw, valid until the next Map. */
