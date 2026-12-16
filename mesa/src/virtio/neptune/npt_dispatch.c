@@ -200,6 +200,19 @@ npt_dispatch_resource_unmap(struct npt_ring *ring, uint64_t context_id,
 
 /* Obelisk: D3D11 rename-replay unmap that ships only [range_begin, range_end) of the slot (the host maps the
  * resource with access_flags and copies that byte range to the same offset). */
+void
+npt_dispatch_prepare_unmap_range(struct npt_cmd_unmap_resource *cmd,
+                                 uint64_t context_id, uint64_t resource_id,
+                                 uint32_t shmem_res_id, uint64_t byte_size,
+                                 uint32_t shmem_offset, uint32_t access_flags,
+                                 uint64_t range_begin, uint64_t range_end)
+{
+   fill_unmap_cmd(cmd, context_id, resource_id, 0, shmem_res_id,
+                  byte_size, shmem_offset, access_flags);
+   cmd->written_range_begin = range_begin;
+   cmd->written_range_end = range_end;
+}
+
 bool
 npt_dispatch_resource_unmap_range_seqno(struct npt_ring *ring, uint64_t context_id,
                                         uint64_t resource_id, uint32_t subresource,

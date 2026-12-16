@@ -303,6 +303,11 @@ struct npt_d3d11_buffer_aux {
    int8_t defer;
    bool pend_dirty, pend_discard;
    uint32_t synced_lo, synced_hi;
+   /* Instance zero and a distant vertex span are often reused together. */
+   uint32_t other_lo, other_hi;
+   /* Bounds of the last indexed draw, valid until the next Map. */
+   uint32_t index_offset, index_count, index_min, index_max;
+   uint8_t index_size;
 };
 
 struct npt_d3d11_buffer_aux *npt_d3d11_buffer_get_aux(struct npt_d3d11_buffer *b);

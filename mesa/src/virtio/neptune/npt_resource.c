@@ -251,8 +251,18 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
    const uint32_t cnt = r->active_count;
    const uint32_t next = cnt ? (r->current_slot + 1u) % cnt : 0u;
 
-   /* Fast path: the wrap-around slot is already free. */
-   if (cnt && !r->slots[next].in_flight) {
+   /* in_flight records a submission, not whether the host still needs it.
+    * Check completion before growing the pool, even on a single-slot ring. */
+   struct npt_d3d_map_slot *slot = &r->slots[next];
+   struct npt_ring *ring = NULL;
+   if (cnt && slot->in_flight) {
+      ring = slot->pending_ring ? slot->pending_ring : r->com->base.device->ring;
+      if (cnt < NPT_D3D_MAP_SLOT_MAX && npt_ring_seqno_reached(ring, slot->pending_seqno)) {
+         slot->in_flight = false;
+         slot->pending_ring = NULL;
+      }
+   }
+   if (cnt && !slot->in_flight) {
       r->current_slot = next;
       return next;
    }
@@ -264,13 +274,10 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
    }
 
    /* At cap (or grow failed): block on the wrap-around slot. */
-   if (r->slots[next].in_flight) {
-      struct npt_ring *ring = r->slots[next].pending_ring
-         ? r->slots[next].pending_ring
-         : r->com->base.device->ring;
-      npt_ring_wait_seqno(ring, r->slots[next].pending_seqno);
-      r->slots[next].in_flight = false;
-      r->slots[next].pending_ring = NULL;
+   if (slot->in_flight) {
+      npt_ring_wait_seqno(ring, slot->pending_seqno);
+      slot->in_flight = false;
+      slot->pending_ring = NULL;
    }
    r->current_slot = next;
    return next;
