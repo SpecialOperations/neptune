@@ -50,6 +50,7 @@ struct npt_cs_encoder {
 
    uint8_t *cur;
    const uint8_t *end;
+   bool wrote_reply;
 };
 
 static inline int
@@ -131,6 +132,7 @@ npt_cs_encoder_acquire(struct npt_cs_encoder *enc)
       return false;
    }
    enc->stream.busy = true;
+   enc->wrote_reply = true;
    mtx_unlock(&enc->mutex);
    return true;
 }

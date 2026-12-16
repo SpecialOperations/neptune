@@ -216,10 +216,12 @@ struct npt_ring {
    /* buffer_size >> NPT_RING_DIRECT_ORDER. */
    uint32_t direct_size;
 
-   /* Bumped each time npt_ring_relax sees ALIVE cleared; reset on
-    * ALIVE set.  abort()s if it hits the threshold so a wedged host
-    * fails loudly instead of spinning forever. */
-   uint32_t watchdog_misses;
+   /* Watchdog ownership & shared heartbeat history across concurrent
+    * waiters on the same ring (each waiter tracks its own missed count
+    * against watchdog_heartbeat_seq). */
+   mtx_t watchdog_mutex;
+   _Atomic uint64_t watchdog_heartbeat_seq;
+   _Atomic int64_t watchdog_last_clear_ns;
 
    /* Virtqueue-seqno roundtrip counter.  Minted outside ring->lock, so
     * seqnos can enter the ring out of order; the host stores the maximum
