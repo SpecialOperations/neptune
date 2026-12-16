@@ -556,7 +556,7 @@ static uint32_t
 render_worker_drain_timeout_ms(void)
 {
    const char *env = getenv("VIRGL_WORKER_DRAIN_TIMEOUT_MS");
-   if (!env || !*env)
+   if (!env || env[0] < '0' || env[0] > '9')
       return 2000;
 
    char *end = NULL;
@@ -624,7 +624,11 @@ render_worker_drain_before_kill(struct render_worker *worker)
 
    struct kevent kev;
    EV_SET(&kev, worker->pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-   if (kevent(kq, &kev, 1, NULL, 0, NULL) < 0) {
+   int krc;
+   do {
+      krc = kevent(kq, &kev, 1, NULL, 0, NULL);
+   } while (krc < 0 && errno == EINTR);
+   if (krc < 0) {
       const int err = errno;
       close(kq);
       if (err == ESRCH || err == ENOENT) {

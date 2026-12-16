@@ -123,10 +123,8 @@ vn_extension_get_spec_version(const char *name)
 #define VN_WATCHDOG_MAX_MISSED_HEARTBEATS 2u
 
 static inline void
-vn_watchdog_record_heartbeat(struct vn_watchdog *watchdog, int64_t now)
+vn_watchdog_record_heartbeat(struct vn_watchdog *watchdog)
 {
-   atomic_store_explicit(&watchdog->last_heartbeat_ns, now,
-                         memory_order_relaxed);
    atomic_fetch_add_explicit(&watchdog->heartbeat_seq, 1,
                              memory_order_release);
 }
@@ -154,13 +152,33 @@ vn_watchdog_acquire(struct vn_watchdog *watchdog)
        mtx_trylock(&watchdog->mutex) == thrd_success) {
       /* register as the only waiting thread that monitors the ring. */
       watchdog->tid = tid;
-      /* Always set alive to true for new watchdog owner because the
-       * last owner might have just unset the alive bit before release.
-       */
-      watchdog->alive = true;
    }
 
    return tid == watchdog->tid;
+}
+
+static void
+vn_watchdog_update_owned(struct vn_watchdog *watchdog,
+                         struct vn_ring *ring,
+                         int64_t now)
+{
+   if (vn_ring_load_status(ring) & VK_RING_STATUS_ALIVE_BIT_MESA) {
+      vn_watchdog_record_heartbeat(watchdog);
+      vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+      atomic_store_explicit(&watchdog->last_clear_ns, now,
+                            memory_order_release);
+      watchdog->alive = true;
+   } else {
+      const int64_t last_clear = atomic_load_explicit(
+         &watchdog->last_clear_ns, memory_order_acquire);
+      if (last_clear < 0) {
+         atomic_store_explicit(&watchdog->last_clear_ns, now,
+                               memory_order_release);
+         watchdog->alive = true;
+      } else {
+         watchdog->alive = (now - last_clear) < VN_WATCHDOG_REPORT_PERIOD_NS;
+      }
+   }
 }
 
 void
@@ -245,18 +263,8 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason)
    struct vn_ring *ring = instance->ring.ring;
    struct vn_watchdog *watchdog = &instance->ring.watchdog;
    const int64_t now = os_time_get_nano();
-   if (vn_watchdog_acquire(watchdog)) {
-      if (vn_ring_load_status(ring) & VK_RING_STATUS_ALIVE_BIT_MESA) {
-         vn_watchdog_record_heartbeat(watchdog, now);
-         vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
-         atomic_store_explicit(&watchdog->last_clear_ns, now,
-                               memory_order_release);
-      } else if (atomic_load_explicit(&watchdog->last_clear_ns,
-                                      memory_order_acquire) == 0) {
-         atomic_store_explicit(&watchdog->last_clear_ns, now,
-                               memory_order_release);
-      }
-   }
+   if (vn_watchdog_acquire(watchdog))
+      vn_watchdog_update_owned(watchdog, ring, now);
 
    const uint64_t seq = atomic_load_explicit(&watchdog->heartbeat_seq,
                                              memory_order_acquire);
@@ -301,30 +309,8 @@ vn_relax(struct vn_relax_state *state)
       struct vn_watchdog *watchdog = &instance->ring.watchdog;
       const int64_t now = os_time_get_nano();
       const bool alive_bit = status & VK_RING_STATUS_ALIVE_BIT_MESA;
-      if (vn_watchdog_acquire(watchdog)) {
-         if (alive_bit) {
-            vn_watchdog_record_heartbeat(watchdog, now);
-            vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
-            atomic_store_explicit(&watchdog->last_clear_ns, now,
-                                  memory_order_release);
-            watchdog->alive = true;
-         } else {
-            const int64_t last_clear = atomic_load_explicit(
-               &watchdog->last_clear_ns, memory_order_acquire);
-            if (last_clear == 0) {
-               atomic_store_explicit(&watchdog->last_clear_ns, now,
-                                     memory_order_release);
-               watchdog->alive = true;
-            } else if (now - last_clear >= VN_WATCHDOG_REPORT_PERIOD_NS) {
-               watchdog->alive = false;
-            } else {
-               watchdog->alive = true;
-            }
-         }
-      } else if (alive_bit) {
-         vn_watchdog_record_heartbeat(watchdog, now);
-         watchdog->alive = true;
-      }
+      if (vn_watchdog_acquire(watchdog))
+         vn_watchdog_update_owned(watchdog, ring, now);
 
       const uint64_t cur_seq = atomic_load_explicit(&watchdog->heartbeat_seq,
                                                     memory_order_acquire);

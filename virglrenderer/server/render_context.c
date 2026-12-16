@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
+#include <arpa/inet.h>
 #include <signal.h>
 #include <sys/event.h>
 #undef LIST_ENTRY
@@ -337,6 +338,25 @@ fail:
 
 #if defined(__APPLE__) && !defined(ENABLE_RENDER_SERVER_WORKER_THREAD)
 
+static void
+render_context_unblock_sigterm(void)
+{
+   sigset_t set;
+   sigemptyset(&set);
+   sigaddset(&set, SIGTERM);
+   sigprocmask(SIG_UNBLOCK, &set, NULL);
+}
+
+static int
+render_context_kevent_add(int kq, const struct kevent *kev)
+{
+   int ret;
+   do {
+      ret = kevent(kq, kev, 1, NULL, 0, NULL);
+   } while (ret < 0 && errno == EINTR);
+   return ret;
+}
+
 static int
 render_context_create_stop_kq(bool *term_pending)
 {
@@ -352,13 +372,16 @@ render_context_create_stop_kq(bool *term_pending)
       return -1;
 
    int kq = kqueue();
-   if (kq < 0)
+   if (kq < 0) {
+      render_context_unblock_sigterm();
       return -1;
+   }
 
    struct kevent kev;
    EV_SET(&kev, SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
-   if (kevent(kq, &kev, 1, NULL, 0, NULL) != 0) {
+   if (render_context_kevent_add(kq, &kev) != 0) {
       close(kq);
+      render_context_unblock_sigterm();
       return -1;
    }
 
@@ -369,12 +392,88 @@ render_context_create_stop_kq(bool *term_pending)
    return kq;
 }
 
+static uint64_t
+render_context_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static bool
+render_context_socket_frame_ready(int fd, intptr_t avail_bytes)
+{
+   if (avail_bytes < (intptr_t)sizeof(struct render_context_socket_header))
+      return false;
+
+   struct render_context_socket_header hdr;
+   ssize_t r;
+   do {
+      r = recv(fd, &hdr, sizeof(hdr), MSG_PEEK | MSG_DONTWAIT);
+   } while (r < 0 && errno == EINTR);
+   if (r < (ssize_t)sizeof(hdr))
+      return false;
+
+   const uint32_t payload_len = ntohl(hdr.length);
+   if (payload_len > sizeof(union render_context_op_request))
+      return true;
+
+   const uint64_t frame_bytes =
+      (uint64_t)sizeof(hdr) + (uint64_t)payload_len;
+   if ((uint64_t)avail_bytes < frame_bytes)
+      return false;
+
+   if (payload_len == sizeof(struct render_context_op_submit_cmd_request)) {
+      const size_t cmd_prefix =
+         sizeof(hdr) + offsetof(struct render_context_op_submit_cmd_request, cmd);
+      uint8_t peek_buf[sizeof(hdr) +
+                       offsetof(struct render_context_op_submit_cmd_request, cmd)];
+      do {
+         r = recv(fd, peek_buf, cmd_prefix, MSG_PEEK | MSG_DONTWAIT);
+      } while (r < 0 && errno == EINTR);
+      if (r < (ssize_t)cmd_prefix)
+         return false;
+
+      enum render_context_op op;
+      uint32_t cmd_size = 0;
+      memcpy(&op, peek_buf + sizeof(hdr) +
+             offsetof(struct render_context_op_submit_cmd_request, header.op),
+             sizeof(op));
+      memcpy(&cmd_size, peek_buf + sizeof(hdr) +
+             offsetof(struct render_context_op_submit_cmd_request, size),
+             sizeof(cmd_size));
+      if (op == RENDER_CONTEXT_OP_SUBMIT_CMD &&
+          cmd_size > sizeof(((struct render_context_op_submit_cmd_request *)0)->cmd)) {
+         const uint64_t tail_bytes =
+            (uint64_t)sizeof(hdr) +
+            (uint64_t)(cmd_size -
+                       sizeof(((struct render_context_op_submit_cmd_request *)0)->cmd));
+         if ((uint64_t)avail_bytes < frame_bytes + tail_bytes)
+            return false;
+      }
+   }
+
+   return true;
+}
+
 static bool
 render_context_drain_socket(struct render_context *ctx, int kq)
 {
    static const struct timespec zero_timeout = { 0, 0 };
+   static const uint64_t max_drain_ns = 500ull * 1000000ull;
+   static const unsigned max_drain_msgs = 256u;
 
-   while (true) {
+   struct kevent del_kev;
+   EV_SET(&del_kev, SIGTERM, EVFILT_SIGNAL, EV_DELETE, 0, 0, NULL);
+   int drc;
+   do {
+      drc = kevent(kq, &del_kev, 1, NULL, 0, NULL);
+   } while (drc < 0 && errno == EINTR);
+
+   const uint64_t deadline = render_context_now_ns() + max_drain_ns;
+   unsigned drained = 0;
+
+   while (drained < max_drain_msgs && render_context_now_ns() < deadline) {
       struct kevent ev;
       const int n = kevent(kq, NULL, 0, &ev, 1, &zero_timeout);
       if (n < 0) {
@@ -385,9 +484,15 @@ render_context_drain_socket(struct render_context *ctx, int kq)
       if (n == 0)
          break;
 
+      if (ev.filter == EVFILT_SIGNAL)
+         continue;
+
       if (ev.filter == EVFILT_READ && ev.data > 0) {
+         if (!render_context_socket_frame_ready(ctx->socket.fd, ev.data))
+            break;
          if (!render_context_dispatch(ctx))
             return false;
+         drained++;
       } else {
          break;
       }
@@ -407,7 +512,8 @@ render_context_run(struct render_context *ctx, int stop_kq, bool term_pending)
 
    struct kevent kev;
    EV_SET(&kev, ctx->socket.fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
-   if (kevent(stop_kq, &kev, 1, NULL, 0, NULL) != 0) {
+   if (render_context_kevent_add(stop_kq, &kev) != 0) {
+      render_context_unblock_sigterm();
       while (render_context_dispatch(ctx)) {
       }
       return false;

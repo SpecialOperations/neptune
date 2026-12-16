@@ -41,6 +41,7 @@ struct npt_queue_sync {
     * fire consumed by an earlier gate on the same ring can't stall this
     * one for a full poll period. */
    bool fast_poll;
+   bool fd_dead;
 
    /* CLOCK_MONOTONIC instant past which the worker gives up and retires
     * the fence as device-lost rather than trap the guest forever.

@@ -103,6 +103,7 @@ npt_queue_alloc_sync(uint32_t ring_idx,
    sync->check_fence = paired->check_fence;
    sync->check_value = paired->check_value;
    sync->fast_poll = false;
+   sync->fd_dead = false;
    sync->deadline_ns = npt_profile_now_ns() +
       (uint64_t)NPT_QUEUE_DEVICE_LOST_SEC * 1000000000ull;
 
@@ -351,9 +352,12 @@ npt_queue_reactor_thread(void *arg)
                   .sync = sync,
                };
             } else {
-               if (sync->sync_fd >= 0 && q->armed_fd != sync->sync_fd) {
+               if (sync->sync_fd >= 0 && !sync->fd_dead &&
+                   q->armed_fd != sync->sync_fd) {
                   if (npt_reactor_arm_fd(reactor->kq, sync->sync_fd, r))
                      q->armed_fd = sync->sync_fd;
+                  else
+                     sync->fd_dead = true;
                }
                have_active = true;
                if (q->next_poll_ns < earliest_wake_ns)
@@ -459,10 +463,16 @@ npt_queue_reactor_thread(void *arg)
                const uint64_t period_ns =
                   (uint64_t)(sync->fast_poll ? NPT_QUEUE_GATE_FAST_POLL_MS
                                              : NPT_QUEUE_GATE_POLL_MS) * 1000000ull;
-               q->next_poll_ns = now + period_ns;
-               if (sync->sync_fd >= 0 && q->armed_fd != sync->sync_fd) {
+               uint64_t next_poll = now + period_ns;
+               if (next_poll > sync->deadline_ns)
+                  next_poll = sync->deadline_ns;
+               q->next_poll_ns = next_poll;
+               if (sync->sync_fd >= 0 && !sync->fd_dead &&
+                   q->armed_fd != sync->sync_fd) {
                   if (npt_reactor_arm_fd(reactor->kq, sync->sync_fd, r))
                      q->armed_fd = sync->sync_fd;
+                  else
+                     sync->fd_dead = true;
                }
                have_active = true;
                if (q->next_poll_ns < earliest_wake_ns)
@@ -489,12 +499,15 @@ npt_queue_reactor_thread(void *arg)
          timeout_ptr = &ts;
       }
 
-      int nev;
-      do {
-         nev = kevent(reactor->kq, NULL, 0, events, ARRAY_SIZE(events), timeout_ptr);
-      } while (nev < 0 && errno == EINTR);
-
-      if (nev <= 0)
+      const int nev =
+         kevent(reactor->kq, NULL, 0, events, ARRAY_SIZE(events), timeout_ptr);
+      if (nev < 0) {
+         if (errno == EINTR)
+            continue;
+         npt_log("queue reactor: kevent failed: %s", strerror(errno));
+         break;
+      }
+      if (nev == 0)
          continue;
 
       /* Phase C: handle EVFILT_READ completions. */
@@ -543,8 +556,15 @@ npt_queue_reactor_thread(void *arg)
             const bool reached =
                npt_d3d12_gate_reached(sync->check_fence, sync->check_value);
 
+            const uint64_t check_now = npt_profile_now_ns();
             mtx_lock(&reactor->mutex);
-            /* Re-validate q is still attached; it cannot be detached until Phase A. */
+            q = r < NPT_QUEUE_MAX_RINGS ? reactor->queues[r] : NULL;
+            if (!q || q->destroying || list_is_empty(&q->pub.sync_thread.syncs) ||
+                list_first_entry(&q->pub.sync_thread.syncs,
+                                 struct npt_queue_sync, head) != sync) {
+               mtx_unlock(&reactor->mutex);
+               continue;
+            }
             if (reached) {
                if (q->armed_fd >= 0) {
                   npt_reactor_disarm_fd(reactor->kq, q->armed_fd);
@@ -561,19 +581,54 @@ npt_queue_reactor_thread(void *arg)
                npt_feedback_poll_interval(ctx, 0);
                npt_queue_sync_retire(&q->pub, sync);
             } else {
-               if (drained) {
-                  /* A fire arrived but the value is not ours: this gate's own
-                   * fire may already have been drained by an earlier one. */
-                  sync->fast_poll = true;
-               } else if (events[i].flags & (EV_EOF | EV_ERROR)) {
-                  npt_reactor_disarm_fd(reactor->kq, q->armed_fd);
-                  q->armed_fd = -1;
+               int dead_fd = -1;
+               if (events[i].flags & (EV_EOF | EV_ERROR)) {
+                  if (q->armed_fd >= 0) {
+                     npt_reactor_disarm_fd(reactor->kq, q->armed_fd);
+                     q->armed_fd = -1;
+                  }
+                  sync->fd_dead = true;
+                  dead_fd = sync->sync_fd;
+                  sync->sync_fd = -1;
                }
-               const uint64_t period_ns =
-                  (uint64_t)(sync->fast_poll ? NPT_QUEUE_GATE_FAST_POLL_MS
-                                             : NPT_QUEUE_GATE_POLL_MS) * 1000000ull;
-               q->next_poll_ns = npt_profile_now_ns() + period_ns;
-               mtx_unlock(&reactor->mutex);
+               if (check_now >= sync->deadline_ns) {
+                  npt_log("queue %u fence_id=%" PRIu64 ": gate value %" PRIu64
+                          " not reached in %us, retiring as device-lost",
+                          q->pub.ring_idx, sync->fence_id, sync->check_value,
+                          NPT_QUEUE_DEVICE_LOST_SEC);
+                  if (q->armed_fd >= 0) {
+                     npt_reactor_disarm_fd(reactor->kq, q->armed_fd);
+                     q->armed_fd = -1;
+                  }
+                  list_del(&sync->head);
+                  q->head_initialized = false;
+                  const uint64_t wait_us =
+                     trace ? npt_reactor_trace_wait_us(q, check_now) : 0;
+                  mtx_unlock(&reactor->mutex);
+                  if (dead_fd >= 0)
+                     close(dead_fd);
+                  if (trace)
+                     npt_profile_log_q_retire(q->pub.ring_idx, sync->fence_id,
+                                              sync->sync_fd, wait_us, 0);
+                  npt_feedback_poll_interval(ctx, 0);
+                  npt_queue_sync_retire(&q->pub, sync);
+               } else {
+                  if (drained) {
+                     /* A fire arrived but the value is not ours: this gate's own
+                      * fire may already have been drained by an earlier one. */
+                     sync->fast_poll = true;
+                  }
+                  const uint64_t period_ns =
+                     (uint64_t)(sync->fast_poll ? NPT_QUEUE_GATE_FAST_POLL_MS
+                                                : NPT_QUEUE_GATE_POLL_MS) * 1000000ull;
+                  uint64_t next_poll = check_now + period_ns;
+                  if (next_poll > sync->deadline_ns)
+                     next_poll = sync->deadline_ns;
+                  q->next_poll_ns = next_poll;
+                  mtx_unlock(&reactor->mutex);
+                  if (dead_fd >= 0)
+                     close(dead_fd);
+               }
             }
          }
       }
@@ -615,7 +670,11 @@ npt_queue_reactor_acquire(struct npt_context *ctx)
    struct kevent kev;
    EV_SET(&kev, NPT_QUEUE_REACTOR_WAKE_IDENT, EVFILT_USER,
           EV_ADD | EV_CLEAR, 0, 0, NULL);
-   if (kevent(reactor->kq, &kev, 1, NULL, 0, NULL) < 0)
+   int krc;
+   do {
+      krc = kevent(reactor->kq, &kev, 1, NULL, 0, NULL);
+   } while (krc < 0 && errno == EINTR);
+   if (krc < 0)
       goto fail_wake;
 
    if (mtx_init(&reactor->mutex, mtx_plain) != thrd_success)
