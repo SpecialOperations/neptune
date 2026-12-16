@@ -43,6 +43,7 @@ struct npt_sync_map_entry {
    void    *mapped_data;   /* host pointer returned by D3D11/12 Map */
    uint32_t mapped_size;
    bool     persistent;    /* D3D12 persistent map: no Unmap expected */
+   bool     direct_shm;    /* direct backend SHM import; skip unmap memcpy */
 };
 
 struct npt_resource {

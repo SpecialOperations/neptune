@@ -219,8 +219,26 @@ npt_gsc_wsi_thread(LPVOID arg)
       mtx_unlock(&c->wsi_mutex);
 
       /* Owned by entry now; the backend closes/consumes the fd. */
-      npt_renderer_wsi_present(renderer, c->wsi, entry.image_index,
-                               entry.wait_fence_fd, entry.sync_interval);
+      if (renderer->ops.wsi_present2 &&
+          (entry.flags & NPT_WSI_PRESENT2_GPU_SYNC)) {
+         struct npt_unix_wsi_present2_params p2 = {
+            .wsi = c->wsi,
+            .image_index = entry.image_index,
+            .result = -1,
+            .wait_fence_fd = entry.wait_fence_fd,
+            .wait_fence_consumed = 0,
+            .sync_interval = entry.sync_interval,
+            .flags = entry.flags,
+            .wait_event_id = entry.wait_event_id,
+            .signal_event_id = entry.signal_event_id,
+            .wait_value = entry.wait_value,
+            .signal_value = entry.signal_value,
+         };
+         npt_renderer_wsi_present2(renderer, &p2);
+      } else {
+         npt_renderer_wsi_present(renderer, c->wsi, entry.image_index,
+                                  entry.wait_fence_fd, entry.sync_interval);
+      }
       mtx_lock(&c->wsi_mutex);
       c->wsi_done++;
       cnd_broadcast(&c->wsi_cond);
@@ -271,24 +289,31 @@ npt_gsc_wsi_stop(struct npt_guest_swapchain_common *c, bool shutting_down)
 }
 
 void
-npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
-                 int wait_fence_fd, uint64_t token, uint32_t sync_interval)
+npt_gsc_wsi_push2(struct npt_guest_swapchain_common *c,
+                  const struct npt_gsc_present_entry *entry)
 {
    mtx_lock(&c->wsi_mutex);
    /* The latency ring caps in-flight presents below the queue size;
     * blocking here is defensive (resize transitions). */
    while ((c->wsi_tail - c->wsi_head) >= NPT_SC_WSI_QUEUE_SIZE)
       cnd_wait(&c->wsi_cond, &c->wsi_mutex);
-   c->wsi_queue[c->wsi_tail % NPT_SC_WSI_QUEUE_SIZE] =
-      (struct npt_gsc_present_entry){
-         .image_index = image_index,
-         .wait_fence_fd = wait_fence_fd,
-         .token = token,
-         .sync_interval = sync_interval,
-      };
+   c->wsi_queue[c->wsi_tail % NPT_SC_WSI_QUEUE_SIZE] = *entry;
    c->wsi_tail++;
    cnd_signal(&c->wsi_cond);
    mtx_unlock(&c->wsi_mutex);
+}
+
+void
+npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
+                 int wait_fence_fd, uint64_t token, uint32_t sync_interval)
+{
+   struct npt_gsc_present_entry entry = {
+      .image_index = image_index,
+      .wait_fence_fd = wait_fence_fd,
+      .token = token,
+      .sync_interval = sync_interval,
+   };
+   npt_gsc_wsi_push2(c, &entry);
 }
 
 /* ------------------------------------------------------------------ */

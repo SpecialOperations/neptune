@@ -304,7 +304,15 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
 
    npt_gsc_display_backpressure_wait(c);
    atomic_fetch_add(&c->image_inflight[i], 1);
-   npt_gsc_wsi_push(c, i, wait_fence_fd, token, SyncInterval);
+   struct npt_gsc_present_entry pentry = {
+      .image_index = i,
+      .wait_fence_fd = wait_fence_fd,
+      .token = token,
+      .sync_interval = SyncInterval,
+      .flags = (!s->no_gpu_fence && dev->renderer->ops.wsi_present2)
+                  ? NPT_WSI_PRESENT2_GPU_SYNC : 0u,
+   };
+   npt_gsc_wsi_push2(c, &pentry);
 
    s->next_image = (i + 1) % NPT_SC_PRESENT_IMAGES;
    c->present_count++;

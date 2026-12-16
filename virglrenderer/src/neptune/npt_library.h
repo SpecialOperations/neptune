@@ -94,6 +94,13 @@ struct npt_d3d_library {
    /* Optional, darwin: same contract as the vkd3d dmabuf twin below.
     * NULL => CREATE_HEAP_FROM_SHMEM fails cleanly (sync-map fallback). */
    PFN_npt_lib_darwin_open_existing_heap_from_fd pfn_darwin_open_existing_heap_from_fd;
+   /* Optional, darwin: IOSurface / MTLSharedEvent / direct map_pool SHM hooks.
+    * NULL when running against an older backend umbrella; callers fall back. */
+   uint32_t (*pfn_texture_iosurface_id)(void *texture);
+   uint32_t (*pfn_texture_create_iosurface_mach_port)(void *texture);
+   uint32_t (*pfn_fence_create_shared_event_mach_port)(void *fence);
+   HRESULT  (*pfn_buffer_import_shm)(void *device, void *resource,
+                                     int fd, uint64_t offset, uint64_t size);
    enum npt_backend_kind backend;
 
    /* NPT_WA_* bits describing the workarounds the loaded backend needs, set in

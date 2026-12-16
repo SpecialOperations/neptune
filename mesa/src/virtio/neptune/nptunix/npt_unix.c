@@ -202,6 +202,7 @@ static NTSTATUS npt_do_alloc_obj_id(void *args)
 
 extern NTSTATUS npt_do_wsi_init(void *);
 extern NTSTATUS npt_do_wsi_present(void *);
+extern NTSTATUS npt_do_wsi_present2(void *);
 extern NTSTATUS npt_do_wsi_destroy(void *);
 extern NTSTATUS npt_do_wsi_drain(void *);
 extern NTSTATUS npt_do_virtgpu_open(void *);
@@ -242,4 +243,5 @@ DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_funcs[] = {
    npt_do_singleton_publish,
    npt_do_singleton_release,
    npt_do_alloc_obj_id,
+   npt_do_wsi_present2,
 };

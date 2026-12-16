@@ -371,6 +371,45 @@ NTSTATUS npt_do_wsi_present(void *args)
    return STATUS_SUCCESS;
 }
 
+NTSTATUS npt_do_wsi_present2(void *args)
+{
+   struct npt_unix_wsi_present2_params *p2 = args;
+   struct npt_unix_wsi *w = wsi_from_handle(p2->wsi);
+   p2->result = -1;
+   p2->wait_fence_consumed = 0;
+   if (!w || p2->image_index >= w->num_images)
+      return STATUS_SUCCESS;
+
+   /* When GPU-side MTLSharedEvent / explicit sync handles ordering on the
+    * compositor/metal queue, avoid blocking this worker thread in CPU poll(wait_fence_fd). */
+   if ((p2->flags & NPT_WSI_PRESENT2_GPU_SYNC) && p2->wait_fence_fd >= 0) {
+#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+      if (!w->dri3_has_explicit_sync) {
+         close(p2->wait_fence_fd);
+         p2->wait_fence_fd = -1;
+         p2->wait_fence_consumed = 1;
+      }
+#else
+      close(p2->wait_fence_fd);
+      p2->wait_fence_fd = -1;
+      p2->wait_fence_consumed = 1;
+#endif
+   }
+
+   struct npt_unix_wsi_present_params p1 = {
+      .wsi = p2->wsi,
+      .image_index = p2->image_index,
+      .result = -1,
+      .wait_fence_fd = p2->wait_fence_fd,
+      .wait_fence_consumed = 0,
+      .sync_interval = p2->sync_interval,
+   };
+   npt_do_wsi_present(&p1);
+   p2->result = p1.result;
+   p2->wait_fence_consumed |= p1.wait_fence_consumed;
+   return STATUS_SUCCESS;
+}
+
 NTSTATUS npt_do_wsi_drain(void *args)
 {
    struct npt_unix_wsi_drain_params *p = args;

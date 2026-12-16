@@ -177,6 +177,10 @@ struct npt_renderer_ops {
                        int wait_fence_fd,
                        uint32_t sync_interval);
 
+   void (*wsi_present2)(struct npt_renderer *renderer,
+                        const struct npt_unix_wsi_present2_params *params,
+                        bool *wait_fence_consumed);
+
    void (*wsi_destroy)(struct npt_renderer *renderer, uint64_t wsi);
 
    /*
@@ -466,6 +470,22 @@ npt_renderer_wsi_present(struct npt_renderer *renderer, uint64_t wsi,
       close(wait_fence_fd);
 #endif
    }
+}
+
+static inline void
+npt_renderer_wsi_present2(struct npt_renderer *renderer,
+                          struct npt_unix_wsi_present2_params *params)
+{
+   bool consumed = false;
+   if (renderer->ops.wsi_present2) {
+      renderer->ops.wsi_present2(renderer, params, &consumed);
+      if (consumed)
+         params->wait_fence_consumed = 1;
+      return;
+   }
+   npt_renderer_wsi_present(renderer, params->wsi, params->image_index,
+                            params->wait_fence_fd, params->sync_interval);
+   params->wait_fence_consumed = 1;
 }
 
 static inline void
