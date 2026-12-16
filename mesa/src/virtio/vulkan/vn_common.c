@@ -118,6 +118,19 @@ vn_extension_get_spec_version(const char *name)
    return index >= 0 ? vn_info_extension_get(index)->spec_version : 0;
 }
 
+#define VN_WATCHDOG_REPORT_PERIOD_NS                                         \
+   ((int64_t)VN_WATCHDOG_REPORT_PERIOD_US * 1000ll)
+#define VN_WATCHDOG_MAX_MISSED_HEARTBEATS 2u
+
+static inline void
+vn_watchdog_record_heartbeat(struct vn_watchdog *watchdog, int64_t now)
+{
+   atomic_store_explicit(&watchdog->last_heartbeat_ns, now,
+                         memory_order_relaxed);
+   atomic_fetch_add_explicit(&watchdog->heartbeat_seq, 1,
+                             memory_order_release);
+}
+
 static inline bool
 vn_watchdog_timeout(const struct vn_watchdog *watchdog)
 {
@@ -134,7 +147,7 @@ vn_watchdog_release(struct vn_watchdog *watchdog)
 }
 
 static bool
-vn_watchdog_acquire(struct vn_watchdog *watchdog, bool alive)
+vn_watchdog_acquire(struct vn_watchdog *watchdog)
 {
    pid_t tid = vn_gettid();
    if (!watchdog->tid && tid != watchdog->tid &&
@@ -144,14 +157,10 @@ vn_watchdog_acquire(struct vn_watchdog *watchdog, bool alive)
       /* Always set alive to true for new watchdog owner because the
        * last owner might have just unset the alive bit before release.
        */
-      alive = true;
+      watchdog->alive = true;
    }
 
-   if (tid != watchdog->tid)
-      return false;
-
-   watchdog->alive = alive;
-   return true;
+   return tid == watchdog->tid;
 }
 
 void
@@ -235,14 +244,30 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason)
 {
    struct vn_ring *ring = instance->ring.ring;
    struct vn_watchdog *watchdog = &instance->ring.watchdog;
-   if (vn_watchdog_acquire(watchdog, true))
-      vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+   const int64_t now = os_time_get_nano();
+   if (vn_watchdog_acquire(watchdog)) {
+      if (vn_ring_load_status(ring) & VK_RING_STATUS_ALIVE_BIT_MESA) {
+         vn_watchdog_record_heartbeat(watchdog, now);
+         vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+         atomic_store_explicit(&watchdog->last_clear_ns, now,
+                               memory_order_release);
+      } else if (atomic_load_explicit(&watchdog->last_clear_ns,
+                                      memory_order_acquire) == 0) {
+         atomic_store_explicit(&watchdog->last_clear_ns, now,
+                               memory_order_release);
+      }
+   }
 
+   const uint64_t seq = atomic_load_explicit(&watchdog->heartbeat_seq,
+                                             memory_order_acquire);
    return (struct vn_relax_state){
       .instance = instance,
       .iter = 0,
       .profile = vn_relax_get_profile(reason),
       .reason_str = vn_relax_reason_string(reason),
+      .last_heartbeat_seq = seq,
+      .last_heartbeat_ns = now,
+      .missed_heartbeats = 0,
    };
 }
 
@@ -274,13 +299,52 @@ vn_relax(struct vn_relax_state *state)
       }
 
       struct vn_watchdog *watchdog = &instance->ring.watchdog;
-      const bool alive = status & VK_RING_STATUS_ALIVE_BIT_MESA;
-      if (vn_watchdog_acquire(watchdog, alive))
-         vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+      const int64_t now = os_time_get_nano();
+      const bool alive_bit = status & VK_RING_STATUS_ALIVE_BIT_MESA;
+      if (vn_watchdog_acquire(watchdog)) {
+         if (alive_bit) {
+            vn_watchdog_record_heartbeat(watchdog, now);
+            vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
+            atomic_store_explicit(&watchdog->last_clear_ns, now,
+                                  memory_order_release);
+            watchdog->alive = true;
+         } else {
+            const int64_t last_clear = atomic_load_explicit(
+               &watchdog->last_clear_ns, memory_order_acquire);
+            if (last_clear == 0) {
+               atomic_store_explicit(&watchdog->last_clear_ns, now,
+                                     memory_order_release);
+               watchdog->alive = true;
+            } else if (now - last_clear >= VN_WATCHDOG_REPORT_PERIOD_NS) {
+               watchdog->alive = false;
+            } else {
+               watchdog->alive = true;
+            }
+         }
+      } else if (alive_bit) {
+         vn_watchdog_record_heartbeat(watchdog, now);
+         watchdog->alive = true;
+      }
 
-      if (vn_watchdog_timeout(watchdog) && !VN_DEBUG(NO_ABORT)) {
-         vn_log(instance, "aborting on expired ring alive status at iter %d",
-                *iter);
+      const uint64_t cur_seq = atomic_load_explicit(&watchdog->heartbeat_seq,
+                                                    memory_order_acquire);
+      if (alive_bit || cur_seq != state->last_heartbeat_seq) {
+         state->last_heartbeat_seq = cur_seq;
+         state->last_heartbeat_ns = now;
+         state->missed_heartbeats = 0;
+      } else if (now - state->last_heartbeat_ns >=
+                 VN_WATCHDOG_REPORT_PERIOD_NS) {
+         state->missed_heartbeats++;
+         state->last_heartbeat_ns = now;
+      }
+
+      if (vn_watchdog_timeout(watchdog) &&
+          state->missed_heartbeats >= VN_WATCHDOG_MAX_MISSED_HEARTBEATS &&
+          !VN_DEBUG(NO_ABORT)) {
+         vn_log(instance,
+                "aborting on expired ring alive status at iter %d "
+                "(missed_heartbeats=%u)",
+                *iter, state->missed_heartbeats);
          abort();
       }
 

@@ -227,10 +227,18 @@ extern struct vn_env vn_env;
  * - sync primitives to signal
  * - query result being available
  */
+/* Per-waiter heartbeat history fields (heartbeat_seq, last_heartbeat_ns,
+ * last_clear_ns) preserve observed renderer heartbeats across watchdog
+ * ownership handoffs so clearing ALIVE_BIT cannot cause false aborts on
+ * concurrent waiters.
+ */
 struct vn_watchdog {
    mtx_t mutex;
    atomic_int tid;
    atomic_bool alive;
+   _Atomic uint64_t heartbeat_seq;
+   _Atomic int64_t last_heartbeat_ns;
+   _Atomic int64_t last_clear_ns;
 };
 
 enum vn_relax_reason {
@@ -274,6 +282,9 @@ struct vn_relax_state {
    uint32_t iter;
    const struct vn_relax_profile profile;
    const char *reason_str;
+   uint64_t last_heartbeat_seq;
+   int64_t last_heartbeat_ns;
+   uint32_t missed_heartbeats;
 };
 
 /* TLS ring
@@ -416,6 +427,9 @@ vn_watchdog_init(struct vn_watchdog *watchdog)
 
    /* initialized to be alive to avoid vn_watchdog_timout false alarm */
    watchdog->alive = true;
+   atomic_init(&watchdog->heartbeat_seq, 0);
+   atomic_init(&watchdog->last_heartbeat_ns, os_time_get_nano());
+   atomic_init(&watchdog->last_clear_ns, 0);
 }
 
 static inline void
