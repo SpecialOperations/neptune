@@ -279,6 +279,16 @@ npt_sync_map_add(struct npt_context *ctx)
 }
 
 static void
+npt_sync_map_release_direct_shm(struct npt_context *ctx,
+                                struct npt_sync_map_entry *e)
+{
+   if (e && e->direct_shm_res) {
+      npt_context_unpin_resource(ctx, e->direct_shm_res);
+      e->direct_shm_res = NULL;
+   }
+}
+
+static void
 npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
 {
    uint32_t idx = (uint32_t)(e - ctx->sync_maps.entries);
@@ -365,45 +375,62 @@ npt_resource_map(struct npt_context *ctx,
          return NPT_E_FAIL;
       }
 
+      /* Direct SHM import aliases guest memory without staging copies, so
+       * restrict it strictly to ID3D11Buffer objects backed by dedicated
+       * persistent SHM (never transient reusable map_pool slots or READ maps). */
       struct npt_d3d_library *lib = npt_renderer_get_library();
       if (lib && lib->backend == NPT_BACKEND_DXMT && lib->pfn_buffer_import_shm &&
+          npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D11BUFFER) &&
           !mip_height && !mip_depth &&
+          (access_flags & NPT_MAP_ACCESS_PERSISTENT) != 0 &&
+          !(access_flags & NPT_MAP_ACCESS_READ) &&
+          api_map_flags == 0 &&
           shmem_res->fd_type == VIRGL_RESOURCE_FD_SHM && shmem_res->u.fd >= 0 &&
           !getenv("NPT_DISABLE_DIRECT_MAP_POOL")) {
          uint64_t direct_sz = byte_size ? byte_size : shmem_res->size - shmem_offset;
          if (direct_sz > shmem_res->size - shmem_offset)
             direct_sz = shmem_res->size - shmem_offset;
-         ID3D11Device *dev11 = NULL;
-         PFN_ID3D11DeviceChild_GetDevice get_dev11 = NPT_COM_VTBL_FUNC(
-            PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(resource),
-            NPT_VTBL_ID3D11DeviceChild_GetDevice);
-         if (get_dev11)
-            get_dev11(resource, &dev11);
-         if (dev11) {
-            HRESULT dhr = lib->pfn_buffer_import_shm(
-               dev11, resource, shmem_res->u.fd, shmem_offset, direct_sz);
-            npt_com_release(dev11);
-            if (!NPT_FAILED(dhr)) {
-               struct npt_sync_map_entry *entry =
-                  npt_sync_map_find(ctx, resource_id, subresource);
-               if (!entry)
-                  entry = npt_sync_map_add(ctx);
-               if (!entry)
-                  return NPT_E_OUTOFMEMORY;
-               *entry = (struct npt_sync_map_entry){
-                  .resource_id  = resource_id,
-                  .subresource  = subresource,
-                  .access_flags = access_flags,
-                  .mapped_data  = NULL,
-                  .mapped_size  = (uint32_t)direct_sz,
-                  .persistent   = !!(access_flags & NPT_MAP_ACCESS_PERSISTENT),
-                  .direct_shm   = true,
-               };
-               *out_row_pitch = (uint32_t)direct_sz;
-               *out_depth_pitch = (uint32_t)direct_sz;
-               *out_mapped_size = (uint32_t)direct_sz;
-               return dhr;
+         struct npt_resource *pinned_shm =
+            npt_context_pin_shm_resource(ctx, shmem_res_id);
+         if (pinned_shm) {
+            ID3D11Device *dev11 = NULL;
+            PFN_ID3D11DeviceChild_GetDevice get_dev11 = NPT_COM_VTBL_FUNC(
+               PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(resource),
+               NPT_VTBL_ID3D11DeviceChild_GetDevice);
+            if (get_dev11)
+               get_dev11(resource, &dev11);
+            if (dev11) {
+               HRESULT dhr = lib->pfn_buffer_import_shm(
+                  dev11, resource, pinned_shm->u.fd, shmem_offset, direct_sz);
+               npt_com_release(dev11);
+               if (!NPT_FAILED(dhr)) {
+                  struct npt_sync_map_entry *entry =
+                     npt_sync_map_find(ctx, resource_id, subresource);
+                  if (entry)
+                     npt_sync_map_release_direct_shm(ctx, entry);
+                  else
+                     entry = npt_sync_map_add(ctx);
+                  if (!entry) {
+                     npt_context_unpin_resource(ctx, pinned_shm);
+                     return NPT_E_OUTOFMEMORY;
+                  }
+                  *entry = (struct npt_sync_map_entry){
+                     .resource_id    = resource_id,
+                     .subresource    = subresource,
+                     .access_flags   = access_flags,
+                     .mapped_data    = NULL,
+                     .mapped_size    = (uint32_t)direct_sz,
+                     .persistent     = false,
+                     .direct_shm     = true,
+                     .direct_shm_res = pinned_shm,
+                  };
+                  *out_row_pitch = (uint32_t)direct_sz;
+                  *out_depth_pitch = (uint32_t)direct_sz;
+                  *out_mapped_size = (uint32_t)direct_sz;
+                  return dhr;
+               }
             }
+            npt_context_unpin_resource(ctx, pinned_shm);
          }
       }
 
@@ -459,6 +486,7 @@ npt_resource_map(struct npt_context *ctx,
        * this indicates guest state drift; replace the stale entry. */
       npt_log("map_resource: resource 0x%" PRIx64 " sub %u already "
               "mapped, replacing stale entry", resource_id, subresource);
+      npt_sync_map_release_direct_shm(ctx, entry);
    } else {
       entry = npt_sync_map_add(ctx);
       if (!entry) {
@@ -595,6 +623,7 @@ npt_resource_unmap(struct npt_context *ctx,
    }
 
    if (entry->direct_shm) {
+      npt_sync_map_release_direct_shm(ctx, entry);
       npt_sync_map_remove(ctx, entry);
       return NPT_S_OK;
    }

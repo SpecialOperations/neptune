@@ -380,9 +380,10 @@ NTSTATUS npt_do_wsi_present2(void *args)
    if (!w || p2->image_index >= w->num_images)
       return STATUS_SUCCESS;
 
-   /* When GPU-side MTLSharedEvent / explicit sync handles ordering on the
-    * compositor/metal queue, avoid blocking this worker thread in CPU poll(wait_fence_fd). */
-   if ((p2->flags & NPT_WSI_PRESENT2_GPU_SYNC) && p2->wait_fence_fd >= 0) {
+   /* Only skip CPU poll(wait_fence_fd) when a real GPU sync event is present;
+    * without wait_event_id there is no GPU-side ordering guarantee yet. */
+   if ((p2->flags & NPT_WSI_PRESENT2_GPU_SYNC) && p2->wait_event_id != 0 &&
+       p2->wait_fence_fd >= 0) {
 #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
       if (!w->dri3_has_explicit_sync) {
          close(p2->wait_fence_fd);

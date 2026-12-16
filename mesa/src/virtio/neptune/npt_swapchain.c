@@ -311,8 +311,9 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
       .wait_fence_fd = wait_fence_fd,
       .token = token,
       .sync_interval = SyncInterval,
-      .flags = (!s->no_gpu_fence && dev->renderer->ops.wsi_present2)
-                  ? NPT_WSI_PRESENT2_GPU_SYNC : 0u,
+      /* Only advertise GPU_SYNC when an explicit wait_event_id is attached;
+       * today sync_file wait_fence_fd is the sole ordering mechanism. */
+      .flags = 0u,
    };
    npt_gsc_wsi_push2(c, &pentry);
 

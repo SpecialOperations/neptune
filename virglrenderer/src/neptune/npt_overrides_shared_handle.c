@@ -39,6 +39,7 @@
 #include "npt_library.h"
 #include "npt_renderer.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -79,9 +80,19 @@ struct npt_darwin_shared_texture {
    uint64_t offset;
 };
 
+struct npt_darwin_shared_texture_v3 {
+   struct npt_darwin_shared_texture base;
+   uint32_t iosurface_id;
+   uint32_t iosurface_mach_port;
+   uint32_t shared_event_mach_port;
+   uint32_t flags;
+};
+
 struct npt_local_shared_entry {
    uint64_t token;
-   struct npt_darwin_shared_texture desc;
+   struct npt_darwin_shared_texture_v3 desc;
+   bool owns_iosurf_port;
+   bool owns_event_port;
 };
 
 struct npt_shared_handle_table {
@@ -109,16 +120,31 @@ npt_shared_handles_ensure(struct npt_context *ctx)
    return t;
 }
 
+static void
+npt_local_shared_entry_cleanup(struct npt_local_shared_entry *e)
+{
+   if (e->desc.base.fd >= 0)
+      close(e->desc.base.fd);
+   if (e->desc.base.version == 3u) {
+      if (e->owns_iosurf_port &&
+          (mach_port_t)e->desc.iosurface_mach_port != MACH_PORT_NULL)
+         mach_port_deallocate(mach_task_self(),
+                              (mach_port_t)e->desc.iosurface_mach_port);
+      if (e->owns_event_port &&
+          (mach_port_t)e->desc.shared_event_mach_port != MACH_PORT_NULL)
+         mach_port_deallocate(mach_task_self(),
+                              (mach_port_t)e->desc.shared_event_mach_port);
+   }
+}
+
 void
 npt_shared_handles_fini(struct npt_context *ctx)
 {
    struct npt_shared_handle_table *t = ctx->shared_handles;
    if (!t)
       return;
-   for (uint32_t i = 0; i < t->count; i++) {
-      if (t->entries[i].desc.fd >= 0)
-         close(t->entries[i].desc.fd);
-   }
+   for (uint32_t i = 0; i < t->count; i++)
+      npt_local_shared_entry_cleanup(&t->entries[i]);
    free(t->entries);
    mtx_destroy(&t->mutex);
    free(t);
@@ -147,14 +173,6 @@ struct npt_vr_dmtx_msg {
 #define NPT_VR_DMTX_FLAG_SHARED_EVENT (1u << 1)
 #define NPT_VR_MACH_MSG_ID            0x4E565232u /* 'NVR2' */
 
-struct npt_darwin_shared_texture_v3 {
-   struct npt_darwin_shared_texture base;
-   uint32_t iosurface_id;
-   uint32_t iosurface_mach_port;
-   uint32_t shared_event_mach_port;
-   uint32_t flags;
-};
-
 struct npt_vr_dmtx_msg_v2 {
    uint32_t magic;        /* 'NVRD' = 0x4452564Eu */
    uint32_t version;      /* 2 */
@@ -179,6 +197,13 @@ struct npt_vr_mach_msg {
    uint32_t flags;
    uint32_t pad;
 };
+
+/* Wire layout must stay bit-exact with Obelisk/vr-runtime/renderer/main.swift. */
+_Static_assert(sizeof(struct npt_vr_mach_msg) == 72, "npt_vr_mach_msg size");
+_Static_assert(offsetof(struct npt_vr_mach_msg, ports[0]) == 28, "ports[0] offset");
+_Static_assert(offsetof(struct npt_vr_mach_msg, ports[1]) == 40, "ports[1] offset");
+_Static_assert(offsetof(struct npt_vr_mach_msg, mach_token) == 56, "mach_token offset");
+_Static_assert(offsetof(struct npt_vr_mach_msg, flags) == 64, "flags offset");
 
 static _Atomic uint64_t g_npt_vr_mach_seq = 1;
 
@@ -206,13 +231,13 @@ npt_vr_send_mach_ports(mach_port_t iosurf_port, mach_port_t event_port,
    msg.body.msgh_descriptor_count = 2;
 
    msg.ports[0].name = iosurf_port;
-   msg.ports[0].disposition = MACH_MSG_TYPE_MOVE_SEND;
+   msg.ports[0].disposition = MACH_MSG_TYPE_COPY_SEND;
    msg.ports[0].type = MACH_MSG_PORT_DESCRIPTOR;
 
+   /* Keep descriptor count == 2 with a valid port disposition even when
+    * event_port == MACH_PORT_NULL so offsets match NeptuneShare exactly. */
    msg.ports[1].name = event_port;
-   msg.ports[1].disposition = event_port != MACH_PORT_NULL
-                                 ? MACH_MSG_TYPE_MOVE_SEND
-                                 : 0;
+   msg.ports[1].disposition = MACH_MSG_TYPE_COPY_SEND;
    msg.ports[1].type = MACH_MSG_PORT_DESCRIPTOR;
 
    msg.mach_token = mach_token;
@@ -232,47 +257,8 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
    if (!pod)
       return;
 
-   struct npt_d3d_library *lib = npt_renderer_get_library();
-   mach_port_t iosurf_port = MACH_PORT_NULL;
-   mach_port_t event_port = MACH_PORT_NULL;
-   uint32_t iosurf_id = 0;
-
-   if (pod->version == 3u) {
-      const struct npt_darwin_shared_texture_v3 *v3 =
-         (const struct npt_darwin_shared_texture_v3 *)pod;
-      iosurf_id = v3->iosurface_id;
-      iosurf_port = (mach_port_t)v3->iosurface_mach_port;
-      event_port = (mach_port_t)v3->shared_event_mach_port;
-   }
-   if (!iosurf_id && lib && lib->pfn_texture_iosurface_id && dxgi_resource_self)
-      iosurf_id = lib->pfn_texture_iosurface_id(dxgi_resource_self);
-   if (iosurf_port == MACH_PORT_NULL && lib &&
-       lib->pfn_texture_create_iosurface_mach_port && dxgi_resource_self)
-      iosurf_port = (mach_port_t)lib->pfn_texture_create_iosurface_mach_port(
-         dxgi_resource_self);
-
-   uint64_t mach_token = 0;
-   uint32_t vr_flags = 0;
-   bool mach_sent = false;
-   if (iosurf_port != MACH_PORT_NULL) {
-      mach_token = atomic_fetch_add(&g_npt_vr_mach_seq, 1u);
-      vr_flags = NPT_VR_DMTX_FLAG_IOSURFACE;
-      if (event_port != MACH_PORT_NULL)
-         vr_flags |= NPT_VR_DMTX_FLAG_SHARED_EVENT;
-      mach_sent = npt_vr_send_mach_ports(iosurf_port, event_port, mach_token,
-                                         vr_flags);
-      if (!mach_sent) {
-         mach_port_deallocate(mach_task_self(), iosurf_port);
-         if (event_port != MACH_PORT_NULL)
-            mach_port_deallocate(mach_task_self(), event_port);
-         mach_token = 0;
-         vr_flags = 0;
-      }
-   }
-
-   if (!mach_sent && pod->fd < 0)
-      return;
-
+   /* Connect to the VR runtime listener BEFORE creating or sending Mach ports
+    * so inactive VR sessions never orphan Mach send rights in transit. */
    struct sockaddr_un addr;
    memset(&addr, 0, sizeof(addr));
    addr.sun_family = AF_UNIX;
@@ -291,6 +277,68 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+      close(sock);
+      return;
+   }
+
+   struct npt_d3d_library *lib = npt_renderer_get_library();
+   mach_port_t iosurf_port = MACH_PORT_NULL;
+   mach_port_t event_port = MACH_PORT_NULL;
+   uint32_t iosurf_id = 0;
+   bool iosurf_owned = false;
+
+   if (pod->version == 3u) {
+      const struct npt_darwin_shared_texture_v3 *v3 =
+         (const struct npt_darwin_shared_texture_v3 *)pod;
+      iosurf_id = v3->iosurface_id;
+      iosurf_port = (mach_port_t)v3->iosurface_mach_port;
+      event_port = (mach_port_t)v3->shared_event_mach_port;
+   }
+
+   if ((!iosurf_id || iosurf_port == MACH_PORT_NULL) &&
+       lib && dxgi_resource_self &&
+       (lib->pfn_texture_iosurface_id ||
+        lib->pfn_texture_create_iosurface_mach_port)) {
+      void *tex2d = NULL;
+      if (NPT_SUCCEEDED(npt_com_query_interface(dxgi_resource_self,
+                                                &NPT_IID_ID3D11Texture2D,
+                                                &tex2d)) && tex2d) {
+         if (!iosurf_id && lib->pfn_texture_iosurface_id)
+            iosurf_id = lib->pfn_texture_iosurface_id(tex2d);
+         if (iosurf_port == MACH_PORT_NULL &&
+             lib->pfn_texture_create_iosurface_mach_port) {
+            iosurf_port = (mach_port_t)lib->pfn_texture_create_iosurface_mach_port(
+               tex2d);
+            iosurf_owned = (iosurf_port != MACH_PORT_NULL);
+         }
+         npt_com_release(tex2d);
+      }
+   }
+
+   uint64_t mach_token = 0;
+   uint32_t vr_flags = 0;
+   bool mach_sent = false;
+   if (iosurf_port != MACH_PORT_NULL) {
+      uint32_t seq = (uint32_t)atomic_fetch_add_explicit(&g_npt_vr_mach_seq, 1u,
+                                                          memory_order_relaxed);
+      if (seq == 0)
+         seq = (uint32_t)atomic_fetch_add_explicit(&g_npt_vr_mach_seq, 1u,
+                                                   memory_order_relaxed);
+      mach_token = ((uint64_t)(uint32_t)getpid() << 32) | (uint64_t)seq;
+      vr_flags = NPT_VR_DMTX_FLAG_IOSURFACE;
+      if (event_port != MACH_PORT_NULL)
+         vr_flags |= NPT_VR_DMTX_FLAG_SHARED_EVENT;
+      mach_sent = npt_vr_send_mach_ports(iosurf_port, event_port, mach_token,
+                                         vr_flags);
+      if (!mach_sent) {
+         mach_token = 0;
+         vr_flags = 0;
+      }
+   }
+   if (iosurf_owned && iosurf_port != MACH_PORT_NULL)
+      mach_port_deallocate(mach_task_self(), iosurf_port);
+
+   if (!mach_sent && pod->fd < 0) {
       close(sock);
       return;
    }
@@ -368,18 +416,50 @@ npt_shared_handles_insert(struct npt_context *ctx,
    if (!t)
       return 0;
 
-   int fd_copy = dup(src->fd);
-   if (fd_copy < 0)
+   struct npt_darwin_shared_texture_v3 copy_desc;
+   memset(&copy_desc, 0, sizeof(copy_desc));
+   if (src->version == 3u) {
+      copy_desc = *(const struct npt_darwin_shared_texture_v3 *)src;
+   } else {
+      copy_desc.base = *src;
+   }
+
+   int fd_copy = -1;
+   if (src->fd >= 0) {
+      fd_copy = dup(src->fd);
+      if (fd_copy < 0)
+         return 0;
+      int fdflags = fcntl(fd_copy, F_GETFD);
+      if (fdflags >= 0)
+         fcntl(fd_copy, F_SETFD, fdflags | FD_CLOEXEC);
+   } else if (src->version != 3u ||
+              (!copy_desc.iosurface_id &&
+               (mach_port_t)copy_desc.iosurface_mach_port == MACH_PORT_NULL)) {
       return 0;
-   int fdflags = fcntl(fd_copy, F_GETFD);
-   if (fdflags >= 0)
-      fcntl(fd_copy, F_SETFD, fdflags | FD_CLOEXEC);
+   }
+   copy_desc.base.fd = fd_copy;
+
+   bool owns_iosurf = false;
+   bool owns_event = false;
+   if (copy_desc.base.version == 3u) {
+      if ((mach_port_t)copy_desc.iosurface_mach_port != MACH_PORT_NULL) {
+         if (mach_port_mod_refs(mach_task_self(),
+                                (mach_port_t)copy_desc.iosurface_mach_port,
+                                MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS)
+            owns_iosurf = true;
+      }
+      if ((mach_port_t)copy_desc.shared_event_mach_port != MACH_PORT_NULL) {
+         if (mach_port_mod_refs(mach_task_self(),
+                                (mach_port_t)copy_desc.shared_event_mach_port,
+                                MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS)
+            owns_event = true;
+      }
+   }
 
    mtx_lock(&t->mutex);
    if (t->count >= NPT_LOCAL_SHARED_MAX_ENTRIES) {
-      /* Evict oldest slot to prevent unbounded fd accumulation in long sessions. */
-      if (t->entries[0].desc.fd >= 0)
-         close(t->entries[0].desc.fd);
+      /* Evict oldest slot to prevent unbounded handle/fd accumulation. */
+      npt_local_shared_entry_cleanup(&t->entries[0]);
       memmove(&t->entries[0], &t->entries[1],
               (t->count - 1) * sizeof(t->entries[0]));
       t->count--;
@@ -389,7 +469,12 @@ npt_shared_handles_insert(struct npt_context *ctx,
          realloc(t->entries, new_cap * sizeof(*n));
       if (!n) {
          mtx_unlock(&t->mutex);
-         close(fd_copy);
+         struct npt_local_shared_entry tmp = {
+            .desc = copy_desc,
+            .owns_iosurf_port = owns_iosurf,
+            .owns_event_port = owns_event,
+         };
+         npt_local_shared_entry_cleanup(&tmp);
          return 0;
       }
       t->entries = n;
@@ -406,15 +491,16 @@ npt_shared_handles_insert(struct npt_context *ctx,
                           : (0x40000000ull | pid_bits | seq_bits);
    struct npt_local_shared_entry *e = &t->entries[t->count++];
    e->token = token;
-   e->desc = *src;
-   e->desc.fd = fd_copy;
+   e->desc = copy_desc;
+   e->owns_iosurf_port = owns_iosurf;
+   e->owns_event_port = owns_event;
    mtx_unlock(&t->mutex);
    return token;
 }
 
 static bool
 npt_shared_handles_lookup(struct npt_context *ctx, uint64_t token,
-                          struct npt_darwin_shared_texture *out)
+                          struct npt_darwin_shared_texture_v3 *out)
 {
    struct npt_shared_handle_table *t = ctx->shared_handles;
    if (!t || !token)
@@ -494,7 +580,7 @@ open_local_shared_resource(struct npt_dispatch_context *dctx,
    if (!guest_handle || !riid || !ppResource)
       return NPT_E_INVALIDARG;
 
-   struct npt_darwin_shared_texture desc;
+   struct npt_darwin_shared_texture_v3 desc;
    uint64_t token = (uint64_t)(uintptr_t)guest_handle;
    if (!npt_shared_handles_lookup(npt_context_from_dispatch(dctx), token, &desc)) {
       npt_log("shared: %s unknown token 0x%" PRIx64, method_name, token);
@@ -509,7 +595,7 @@ open_local_shared_resource(struct npt_dispatch_context *dctx,
 
    HRESULT hr = open_shared(d3d11_device_self, (HANDLE)(uintptr_t)&desc, riid, ppResource);
    npt_log("shared: %s token=0x%" PRIx64 " (%ux%u fmt=%u) -> hr=0x%x obj=%p",
-           method_name, token, desc.width, desc.height, desc.dxgi_format,
+           method_name, token, desc.base.width, desc.base.height, desc.base.dxgi_format,
            hr, *ppResource);
    return hr;
 }

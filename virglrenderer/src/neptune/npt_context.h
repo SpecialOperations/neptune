@@ -44,6 +44,7 @@ struct npt_sync_map_entry {
    uint32_t mapped_size;
    bool     persistent;    /* D3D12 persistent map: no Unmap expected */
    bool     direct_shm;    /* direct backend SHM import; skip unmap memcpy */
+   struct npt_resource *direct_shm_res; /* pinned SHM backing for direct_shm */
 };
 
 struct npt_resource {

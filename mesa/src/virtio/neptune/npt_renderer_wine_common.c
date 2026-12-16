@@ -161,14 +161,28 @@ wine_wsi_present2(struct npt_renderer *r,
                   bool *wait_fence_consumed)
 {
    (void)r;
+   static _Atomic bool wsi_present2_unsupported = false;
    struct npt_unix_wsi_present2_params p = *in_params;
    p.result = -1;
    p.wait_fence_consumed = 0;
-   npt_wine_unix_call(npt_unix_wsi_present2, &p);
+
+   if (!atomic_load_explicit(&wsi_present2_unsupported, memory_order_acquire)) {
+      NTSTATUS st = npt_wine_unix_call(npt_unix_wsi_present2, &p);
+      if (st == 0) {
+         if (wait_fence_consumed)
+            *wait_fence_consumed = (p.wait_fence_consumed != 0);
+         if (p.wait_fence_fd >= 0 && !p.wait_fence_consumed)
+            npt_wine_unixlib_close(p.wait_fence_fd);
+         return;
+      }
+      atomic_store_explicit(&wsi_present2_unsupported, true,
+                            memory_order_release);
+   }
+
+   /* Older unixlib without present2: fall back to v1 present once. */
+   unixlib_wsi_present(p.wsi, p.image_index, p.wait_fence_fd, p.sync_interval);
    if (wait_fence_consumed)
-      *wait_fence_consumed = (p.wait_fence_consumed != 0);
-   if (p.wait_fence_fd >= 0 && !p.wait_fence_consumed)
-      npt_wine_unixlib_close(p.wait_fence_fd);
+      *wait_fence_consumed = true;
 }
 
 static void

@@ -745,6 +745,14 @@ npt_context_destroy(struct npt_context *ctx)
    _mesa_hash_table_destroy(ctx->heap_import_table, NULL);
    mtx_destroy(&ctx->heap_import_mutex);
 
+   for (uint32_t i = 0; i < ctx->sync_maps.count; i++) {
+      struct npt_sync_map_entry *e = &ctx->sync_maps.entries[i];
+      if (e->direct_shm_res) {
+         npt_context_unpin_resource(ctx, e->direct_shm_res);
+         e->direct_shm_res = NULL;
+      }
+   }
+
    _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
    mtx_destroy(&ctx->resource_mutex);
 
