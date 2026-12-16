@@ -159,11 +159,38 @@ test_other_vcmds_coalesced(void)
    assert(blob_words[2 + VCMD_RES_CREATE_BLOB_SIZE_HI] == 1u);
 }
 
+static void
+test_submit_cmd_bounds_checks(void)
+{
+   struct mock_transport m;
+   struct npt_vtest_protocol p;
+
+   /* Unaligned byte sizes must mark dead and emit zero transport writes. */
+   reset_mock(&m, &p);
+   uint8_t buf[8] = { 0 };
+   npt_vtest_vcmd_submit_cmd(&p, buf, 3);
+   assert(p.dead);
+   assert(m.write_calls == 0);
+
+   reset_mock(&m, &p);
+   npt_vtest_vcmd_submit_cmd(&p, buf, 5);
+   assert(p.dead);
+   assert(m.write_calls == 0);
+
+   /* 32-bit dword count overflow (hw + sz/4 > UINT32_MAX) must mark dead. */
+   reset_mock(&m, &p);
+   const size_t overflow_sz = ((size_t)UINT32_MAX - 4u) * 4u;
+   npt_vtest_vcmd_submit_cmd(&p, buf, overflow_sz);
+   assert(p.dead);
+   assert(m.write_calls == 0);
+}
+
 int
 main(void)
 {
    test_submit_cmd_coalesce();
    test_other_vcmds_coalesced();
+   test_submit_cmd_bounds_checks();
    printf("test_npt_vtest_coalesce: PASS\n");
    return 0;
 }

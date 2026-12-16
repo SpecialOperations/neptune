@@ -47,14 +47,22 @@ static NTSTATUS npt_do_connect(void *args)
 static NTSTATUS npt_do_read(void *args)
 {
    struct npt_unix_rw_params *p = args;
-   p->result = read(p->fd, p->buf, p->size);
+   ssize_t r;
+   do {
+      r = read(p->fd, p->buf, p->size);
+   } while (r < 0 && errno == EINTR);
+   p->result = r;
    return STATUS_SUCCESS;
 }
 
 static NTSTATUS npt_do_write(void *args)
 {
    struct npt_unix_rw_params *p = args;
-   p->result = write(p->fd, p->buf, p->size);
+   ssize_t r;
+   do {
+      r = write(p->fd, p->buf, p->size);
+   } while (r < 0 && errno == EINTR);
+   p->result = r;
    return STATUS_SUCCESS;
 }
 
@@ -92,7 +100,11 @@ static NTSTATUS npt_do_receive_fd(void *args)
       .msg_iov = &iov, .msg_iovlen = 1,
       .msg_control = cmsg_buf, .msg_controllen = sizeof(cmsg_buf),
    };
-   if (recvmsg(p->sock_fd, &msg, 0) < 0) {
+   ssize_t r;
+   do {
+      r = recvmsg(p->sock_fd, &msg, 0);
+   } while (r < 0 && errno == EINTR);
+   if (r < 0) {
       p->result_fd = -1; return STATUS_SUCCESS;
    }
    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);

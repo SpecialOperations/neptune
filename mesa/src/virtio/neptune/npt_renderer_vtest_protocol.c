@@ -50,9 +50,14 @@ void
 npt_vtest_vcmd_create_renderer(struct npt_vtest_protocol *p, const char *name)
 {
    const size_t sz = strlen(name) + 1;
+   if (sz > UINT32_MAX) {
+      npt_log("vtest: create_renderer size %zu exceeds uint32_t", sz);
+      p->dead = true;
+      return;
+   }
    uint8_t stack_buf[256];
    uint32_t h[VTEST_HDR_SIZE];
-   h[VTEST_CMD_LEN] = sz;
+   h[VTEST_CMD_LEN] = (uint32_t)sz;
    h[VTEST_CMD_ID] = VCMD_CREATE_RENDERER;
    if (sz <= sizeof(stack_buf) - sizeof(h)) {
       memcpy(stack_buf, h, sizeof(h));
@@ -231,7 +236,13 @@ npt_vtest_vcmd_submit_cmd(struct npt_vtest_protocol *p, const void *data, size_t
                  sizeof(struct vcmd_submit_cmd2_batch),
                  "vcmd_submit_cmd2_pkt_hdr must have no padding");
 
-   const uint32_t cw = (uint32_t)(sz / 4), hw = 1 + 8;
+   const uint32_t hw = 1 + 8;
+   if ((sz & 3u) != 0 || (sz / 4u) > (size_t)(UINT32_MAX - hw)) {
+      npt_log("vtest: submit_cmd invalid size %zu (hw=%u)", sz, hw);
+      p->dead = true;
+      return;
+   }
+   const uint32_t cw = (uint32_t)(sz / 4u);
    struct vcmd_submit_cmd2_pkt_hdr hdr;
    memset(&hdr, 0, sizeof(hdr));
    hdr.h[VTEST_CMD_LEN] = hw + cw;
