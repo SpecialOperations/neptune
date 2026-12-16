@@ -104,6 +104,8 @@ struct npt_ring {
 
    /* Guarded by ring->mutex/cond.  64-bit to avoid wraparound. */
    uint64_t virtqueue_seqno;
+   uint32_t published_head;
+   bool shared_wake;
 };
 
 /* Caller holds ring->mutex. */

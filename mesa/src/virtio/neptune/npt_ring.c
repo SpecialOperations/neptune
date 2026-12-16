@@ -14,6 +14,13 @@
 #ifndef _WIN32
 #include <errno.h>
 #include <sys/resource.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -738,6 +745,27 @@ npt_ring_send_com_release(struct npt_device *dev, uint64_t host_id)
 static void
 npt_ring_notify(struct npt_ring *ring)
 {
+#if defined(__APPLE__) && !defined(_WIN32)
+   if (npt_ring_load_status(ring) & NPT_RING_STATUS_SHARED_WAKE_BIT) {
+      typedef int (*PFN_wake)(void *, size_t, uint32_t);
+      static PFN_wake pfn_wake;
+      static int resolved;
+      if (!resolved) {
+         pfn_wake = (PFN_wake)(uintptr_t)dlsym(RTLD_DEFAULT, "os_sync_wake_by_address_any");
+         resolved = 1;
+      }
+      if (pfn_wake) {
+         int rc = pfn_wake((void *)(uintptr_t)ring->tail, sizeof(uint32_t), 1u);
+         if (rc >= 0 || errno == ENOENT)
+            return;
+      }
+   }
+#elif defined(__linux__)
+   if (npt_ring_load_status(ring) & NPT_RING_STATUS_SHARED_WAKE_BIT) {
+      if (syscall(SYS_futex, (void *)(uintptr_t)ring->tail, FUTEX_WAKE, 1, NULL, NULL, 0) > 0)
+         return;
+   }
+#endif
    struct npt_cmd_notify_ring cmd;
    memset(&cmd, 0, sizeof(cmd));
    cmd.header.cmd_type = NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RING,

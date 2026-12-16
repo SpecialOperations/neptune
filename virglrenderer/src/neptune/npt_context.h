@@ -142,6 +142,8 @@ struct npt_context {
     * cache (npt_cs.h).  Registration of a NEW id never bumps it: a
     * cache can only hold ids that were present, and a fresh id is a
     * miss until first looked up. */
+#define NPT_UNREGISTER_RING_SIZE 16u
+   _Atomic uint32_t unregister_slots[NPT_UNREGISTER_RING_SIZE];
    _Atomic uint64_t object_gen;
 
    mtx_t pending_blob_mutex;

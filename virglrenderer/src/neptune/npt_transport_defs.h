@@ -73,7 +73,8 @@ struct npt_cmd_set_reply_stream {
  * clears and re-checks to detect a wedged host. */
 #define NPT_RING_STATUS_IDLE_BIT  (1u << 0)
 #define NPT_RING_STATUS_FATAL_BIT (1u << 1)
-#define NPT_RING_STATUS_ALIVE_BIT (1u << 2)
+#define NPT_RING_STATUS_ALIVE_BIT       (1u << 2)
+#define NPT_RING_STATUS_SHARED_WAKE_BIT (1u << 3)
 
 struct npt_cmd_create_ring {
    struct npt_command_header header;

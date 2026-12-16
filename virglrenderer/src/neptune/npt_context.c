@@ -178,6 +178,15 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
    return false;
 }
 
+static inline uint32_t
+npt_lookup_cache_slot(uint64_t id)
+{
+   /* ids are COM pointers (16-byte aligned) or small monotonic guest
+    * counters; fold the useful bits down. */
+   return (uint32_t)((id >> 4) ^ (id >> 16) ^ (id >> 28)) &
+          (NPT_CS_LOOKUP_CACHE_SIZE - 1);
+}
+
 void
 npt_context_register_object(struct npt_context *ctx,
                             uint64_t id,
@@ -201,8 +210,11 @@ npt_context_register_object(struct npt_context *ctx,
          if (existing->type == NPT_OBJECT_TYPE_IUNKNOWN ||
              npt_object_type_has_ancestor(type, existing->type)) {
             existing->type = type;
-            atomic_fetch_add_explicit(&ctx->object_gen, 1,
-                                      memory_order_release);
+            uint64_t g = atomic_load_explicit(&ctx->object_gen,
+                                              memory_order_relaxed);
+            atomic_store_explicit(&ctx->unregister_slots[g & (NPT_UNREGISTER_RING_SIZE - 1u)],
+                                  npt_lookup_cache_slot(id), memory_order_release);
+            atomic_store_explicit(&ctx->object_gen, g + 1, memory_order_release);
          } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
                     !npt_object_type_has_ancestor(existing->type, type)) {
             npt_log("object table: id 0x%016" PRIx64
@@ -240,9 +252,13 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
    if (entry) {
       free(entry->data);
       _mesa_hash_table_remove(ctx->object_table, entry);
-      /* Invalidate every decoder's lookup cache before the id can be
-       * reused by a new object. */
-      atomic_fetch_add_explicit(&ctx->object_gen, 1, memory_order_release);
+      /* Record evicted slot in ring before bumping object_gen so decoders
+       * <= 8 invalidations behind can clear only changed slots. */
+      uint64_t g = atomic_load_explicit(&ctx->object_gen,
+                                        memory_order_relaxed);
+      atomic_store_explicit(&ctx->unregister_slots[g & (NPT_UNREGISTER_RING_SIZE - 1u)],
+                            npt_lookup_cache_slot(id), memory_order_release);
+      atomic_store_explicit(&ctx->object_gen, g + 1, memory_order_release);
    }
    mtx_unlock(&ctx->object_mutex);
 }
@@ -285,15 +301,6 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
    return obj && npt_object_type_is_compatible(actual, want);
 }
 
-static inline uint32_t
-npt_lookup_cache_slot(uint64_t id)
-{
-   /* ids are COM pointers (16-byte aligned) or small monotonic guest
-    * counters; fold the useful bits down. */
-   return (uint32_t)((id >> 4) ^ (id >> 16) ^ (id >> 28)) &
-          (NPT_CS_LOOKUP_CACHE_SIZE - 1);
-}
-
 /* Obelisk diagnostic: ids that missed a lookup, to report a later (racing) registration of the same id. */
 static _Atomic uint64_t npt_diag_missed[64];
 static _Atomic unsigned npt_diag_missed_pos;
@@ -329,10 +336,26 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
     * can never hand out an id that was removed before this call. */
    struct npt_cs_lookup_entry *ce = NULL;
    if (likely(dec)) {
-      const uint64_t gen =
+      uint64_t gen =
          atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
       if (unlikely(dec->lookup_gen != gen)) {
-         memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
+         uint64_t delta = gen - dec->lookup_gen;
+         if (delta <= 8u) {
+            for (uint64_t k = 0; k < delta; k++) {
+               uint32_t slot = atomic_load_explicit(
+                  &ctx->unregister_slots[(dec->lookup_gen + k) & (NPT_UNREGISTER_RING_SIZE - 1u)],
+                  memory_order_acquire);
+               dec->lookup_cache[slot].id = 0;
+            }
+            uint64_t gen2 =
+               atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
+            if (unlikely(gen2 != gen)) {
+               memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
+               gen = gen2;
+            }
+         } else {
+            memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
+         }
          dec->lookup_gen = gen;
       }
       ce = &dec->lookup_cache[npt_lookup_cache_slot(id)];
