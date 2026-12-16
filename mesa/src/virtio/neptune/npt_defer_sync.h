@@ -10,6 +10,7 @@
 #ifndef NPT_DEFER_SYNC_H
 #define NPT_DEFER_SYNC_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -17,6 +18,16 @@
 #define NPT_DEFER_MAX_SPANS    16u
 #define NPT_DEFER_COALESCE_GAP 4096u
 #define NPT_DEFER_BATCH_SIZE   8u
+
+static inline bool
+npt_defer_try_addref_pub(_Atomic uint32_t *pub_ref)
+{
+   uint32_t pr = atomic_load_explicit(pub_ref, memory_order_acquire);
+   while (pr > 0 && !atomic_compare_exchange_weak_explicit(
+             pub_ref, &pr, pr + 1,
+             memory_order_acq_rel, memory_order_acquire)) {}
+   return pr > 0;
+}
 
 struct npt_defer_span {
    uint32_t lo;

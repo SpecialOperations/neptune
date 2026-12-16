@@ -4,7 +4,9 @@
  */
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "../npt_defer_sync.h"
 
@@ -329,6 +331,123 @@ test_span_coalescing(void)
    assert(ship_hi == last_lo + 512u);
 }
 
+struct mock_defer_buf {
+   _Atomic uint32_t pub_ref;
+   bool in_list;
+   uint32_t *payload;
+};
+
+struct mock_cas_ctx {
+   atomic_flag lock;
+   struct mock_defer_buf *slots[2000];
+   unsigned count;
+   bool producer_done;
+};
+
+static void
+mock_lock(atomic_flag *f)
+{
+   while (atomic_flag_test_and_set_explicit(f, memory_order_acquire))
+      ;
+}
+
+static void
+mock_unlock(atomic_flag *f)
+{
+   atomic_flag_clear_explicit(f, memory_order_release);
+}
+
+static void *
+cas_consumer_thread(void *arg)
+{
+   struct mock_cas_ctx *ctx = arg;
+   for (;;) {
+      struct mock_defer_buf *b = NULL;
+      bool done = false;
+      mock_lock(&ctx->lock);
+      for (unsigned i = 0; i < ctx->count; i++) {
+         struct mock_defer_buf *cand = ctx->slots[i];
+         if (cand && cand->in_list && npt_defer_try_addref_pub(&cand->pub_ref)) {
+            cand->in_list = false;
+            ctx->slots[i] = NULL;
+            b = cand;
+            break;
+         }
+      }
+      done = !b && ctx->producer_done;
+      mock_unlock(&ctx->lock);
+      if (done)
+         break;
+      if (!b)
+         continue;
+      assert(*b->payload == 0xdeadbeefu);
+      *b->payload = 0xcafebabeu;
+      uint32_t prev = atomic_fetch_sub_explicit(&b->pub_ref, 1, memory_order_acq_rel);
+      if (prev == 1) {
+         free(b->payload);
+         free(b);
+      }
+   }
+   return NULL;
+}
+
+static void
+test_cas_pub_ref_acquire(void)
+{
+   _Atomic uint32_t ref0 = 0;
+   assert(!npt_defer_try_addref_pub(&ref0));
+   assert(atomic_load(&ref0) == 0);
+
+   _Atomic uint32_t ref1 = 1;
+   assert(npt_defer_try_addref_pub(&ref1));
+   assert(atomic_load(&ref1) == 2);
+
+   _Atomic uint32_t ref5 = 5;
+   assert(npt_defer_try_addref_pub(&ref5));
+   assert(atomic_load(&ref5) == 6);
+
+   struct mock_cas_ctx ctx;
+   memset(&ctx, 0, sizeof(ctx));
+   atomic_flag_clear(&ctx.lock);
+
+   pthread_t th;
+   assert(pthread_create(&th, NULL, cas_consumer_thread, &ctx) == 0);
+
+   for (unsigned i = 0; i < 2000; i++) {
+      struct mock_defer_buf *b = malloc(sizeof(*b));
+      assert(b != NULL);
+      atomic_init(&b->pub_ref, 1);
+      b->in_list = true;
+      b->payload = malloc(sizeof(uint32_t));
+      assert(b->payload != NULL);
+      *b->payload = 0xdeadbeefu;
+
+      mock_lock(&ctx.lock);
+      ctx.slots[ctx.count++] = b;
+      mock_unlock(&ctx.lock);
+
+      if ((i & 7u) == 0)
+         sched_yield();
+
+      uint32_t prev = atomic_fetch_sub_explicit(&b->pub_ref, 1, memory_order_acq_rel);
+      if (prev == 1) {
+         mock_lock(&ctx.lock);
+         if (b->in_list) {
+            b->in_list = false;
+            ctx.slots[i] = NULL;
+         }
+         mock_unlock(&ctx.lock);
+         free(b->payload);
+         free(b);
+      }
+   }
+
+   mock_lock(&ctx.lock);
+   ctx.producer_done = true;
+   mock_unlock(&ctx.lock);
+   pthread_join(th, NULL);
+}
+
 int
 main(void)
 {
@@ -338,6 +457,7 @@ main(void)
    test_exact_epoch_invalidation_and_restarts();
    test_instancing_elision();
    test_span_coalescing();
+   test_cas_pub_ref_acquire();
    printf("test_npt_defer_sync: PASS\n");
    return 0;
 }

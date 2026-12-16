@@ -804,22 +804,21 @@ npt_defer_flush_all_pending(void *self)
       npt_ctx_state_take();
       list_for_each_entry(struct npt_d3d11_buffer_aux, baux,
                           &npt_defer_pend_list, pend_head) {
-         if (baux->com && baux->com->base.device == dev &&
-             atomic_load_explicit(&baux->com->base.pub_ref,
-                                  memory_order_acquire) > 0) {
-            list_delinit(&baux->pend_head);
-            baux->in_pend_list = false;
-            b = (struct npt_d3d11_buffer *)baux->com;
-            npt_com_hold(b);
-            break;
-         }
+         if (!baux->com || baux->com->base.device != dev)
+            continue;
+         if (!npt_defer_try_addref_pub(&baux->com->base.pub_ref))
+            continue;
+         list_delinit(&baux->pend_head);
+         baux->in_pend_list = false;
+         b = (struct npt_d3d11_buffer *)baux->com;
+         break;
       }
       npt_ctx_state_give();
       if (!b)
          break;
       if (npt_defer_pending(b))
          npt_defer_ship_all(&batch, b);
-      npt_com_unhold(b);
+      npt_com_default_release(b);
    }
 }
 
