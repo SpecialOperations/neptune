@@ -164,6 +164,7 @@ struct npt_queue_reactor {
    thrd_t thread;
    uint32_t refcount;
    bool stop;
+   bool dead;
    struct npt_queue_entry *queues[NPT_QUEUE_MAX_RINGS];
    struct list_head head;
 };
@@ -634,6 +635,21 @@ npt_queue_reactor_thread(void *arg)
       }
    }
 
+   mtx_lock(&reactor->mutex);
+   if (!reactor->stop) {
+      reactor->dead = true;
+      for (uint32_t r = 0; r < NPT_QUEUE_MAX_RINGS; r++) {
+         struct npt_queue_entry *q = reactor->queues[r];
+         if (q) {
+            q->armed_fd = -1;
+            reactor->queues[r] = NULL;
+            q->detached = true;
+         }
+      }
+      cnd_broadcast(&reactor->cond);
+   }
+   mtx_unlock(&reactor->mutex);
+
    return 0;
 }
 
@@ -718,8 +734,10 @@ npt_queue_reactor_release(struct npt_queue_reactor *reactor)
 
    mtx_lock(&reactor->mutex);
    reactor->stop = true;
+   const bool dead = reactor->dead;
    mtx_unlock(&reactor->mutex);
-   npt_reactor_wake(reactor);
+   if (!dead)
+      npt_reactor_wake(reactor);
 
    thrd_join(reactor->thread, NULL);
 
@@ -750,6 +768,14 @@ npt_queue_sync_submit(struct npt_queue *queue,
    struct npt_queue_reactor *reactor = entry->reactor;
 
    mtx_lock(&reactor->mutex);
+   if (reactor->dead) {
+      mtx_unlock(&reactor->mutex);
+      npt_event_release_proxy(queue->context, sync->release_proxy);
+      if (sync->check_fence)
+         npt_d3d12_gate_release(sync->check_fence);
+      npt_queue_free_sync(sync);
+      return false;
+   }
    const bool was_empty = list_is_empty(&queue->sync_thread.syncs);
    list_addtail(&sync->head, &queue->sync_thread.syncs);
    mtx_unlock(&reactor->mutex);
@@ -783,7 +809,7 @@ npt_queue_create(struct npt_context *ctx, uint32_t ring_idx)
    }
 
    mtx_lock(&reactor->mutex);
-   if (reactor->queues[ring_idx] != NULL) {
+   if (reactor->dead || reactor->queues[ring_idx] != NULL) {
       mtx_unlock(&reactor->mutex);
       npt_queue_reactor_release(reactor);
       free(entry);
@@ -807,11 +833,13 @@ npt_queue_destroy(struct npt_queue *queue)
 
    mtx_lock(&reactor->mutex);
    entry->destroying = true;
+   const bool dead = reactor->dead;
    mtx_unlock(&reactor->mutex);
-   npt_reactor_wake(reactor);
+   if (!dead)
+      npt_reactor_wake(reactor);
 
    mtx_lock(&reactor->mutex);
-   while (!entry->detached)
+   while (!entry->detached && !reactor->dead)
       cnd_wait(&reactor->cond, &reactor->mutex);
    mtx_unlock(&reactor->mutex);
 
