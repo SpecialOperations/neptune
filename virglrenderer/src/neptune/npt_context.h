@@ -116,6 +116,15 @@ struct npt_context {
 
    mtx_t ring_mutex;
    struct list_head rings;
+   uint32_t ring_count;
+   bool multi_ring_seen;
+   struct {
+      uint64_t guest_id;
+      void *device;
+   } *unprotected_d3d11_devices;
+   uint32_t unprotected_d3d11_count;
+   uint32_t unprotected_d3d11_cap;
+   _Atomic uint32_t unprotected_d3d11_count_atomic;
 
    /* Watchdog-reporter thread, lazily started by CREATE_RING.  OR-sets
     * NPT_RING_STATUS_ALIVE_BIT on every monitored ring at a period
@@ -353,6 +362,14 @@ npt_context_on_ring_fatal(struct npt_context *ctx);
 bool
 npt_context_ring_monitor_init(struct npt_context *ctx,
                               uint32_t report_period_us);
+
+bool
+npt_context_track_unprotected_d3d11_device(struct npt_context *ctx,
+                                           uint64_t guest_id,
+                                           void *device);
+
+void
+npt_context_on_ring_added_locked(struct npt_context *ctx);
 
 /* Block until ring->id advances past ring_seqno or the context goes
  * fatal.  Returns false on cnd_wait failure; true on normal progress

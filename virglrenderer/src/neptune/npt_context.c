@@ -844,6 +844,22 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
    if (!obj)
       return;
 
+   if (unlikely(atomic_load_explicit(&ctx->unprotected_d3d11_count_atomic,
+                                     memory_order_relaxed) != 0u)) {
+      mtx_lock(&ctx->ring_mutex);
+      for (uint32_t i = 0; i < ctx->unprotected_d3d11_count; i++) {
+         if (ctx->unprotected_d3d11_devices[i].guest_id == guest_id) {
+            ctx->unprotected_d3d11_devices[i] =
+               ctx->unprotected_d3d11_devices[--ctx->unprotected_d3d11_count];
+            atomic_store_explicit(&ctx->unprotected_d3d11_count_atomic,
+                                  ctx->unprotected_d3d11_count,
+                                  memory_order_relaxed);
+            break;
+         }
+      }
+      mtx_unlock(&ctx->ring_mutex);
+   }
+
    npt_feedback_forget_orphan_signals(ctx, obj);
    npt_com_release(obj);
 
@@ -1191,6 +1207,7 @@ npt_context_destroy(struct npt_context *ctx)
    cnd_destroy(&ctx->wait_ring.cond);
    mtx_destroy(&ctx->wait_ring.mutex);
 
+   free(ctx->unprotected_d3d11_devices);
    mtx_destroy(&ctx->ring_mutex);
 
    free(ctx->debug_name);
@@ -1305,7 +1322,7 @@ npt_context_ring_monitor_thread(void *arg)
          mtx_lock(&ctx->ring_mutex);
          list_for_each_entry (struct npt_ring, ring, &ctx->rings, head) {
             if (ring->monitor)
-               npt_ring_set_status_bits(ring, NPT_RING_STATUS_ALIVE_BIT);
+               npt_ring_stamp_alive(ring);
          }
          mtx_unlock(&ctx->ring_mutex);
          ret = 0;
@@ -1332,6 +1349,53 @@ npt_context_ring_monitor_thread(void *arg)
    }
 
    return ret;
+}
+
+bool
+npt_context_track_unprotected_d3d11_device(struct npt_context *ctx,
+                                           uint64_t guest_id,
+                                           void *device)
+{
+   if (!ctx || !guest_id || !device)
+      return false;
+   mtx_lock(&ctx->ring_mutex);
+   if (ctx->multi_ring_seen || ctx->ring_count > 1u) {
+      mtx_unlock(&ctx->ring_mutex);
+      return false;
+   }
+   if (ctx->unprotected_d3d11_count == ctx->unprotected_d3d11_cap) {
+      uint32_t new_cap = ctx->unprotected_d3d11_cap
+         ? ctx->unprotected_d3d11_cap * 2u : 4u;
+      void *arr = realloc(ctx->unprotected_d3d11_devices,
+                          new_cap * sizeof(*ctx->unprotected_d3d11_devices));
+      if (!arr) {
+         mtx_unlock(&ctx->ring_mutex);
+         return false;
+      }
+      ctx->unprotected_d3d11_devices = arr;
+      ctx->unprotected_d3d11_cap = new_cap;
+   }
+   ctx->unprotected_d3d11_devices[ctx->unprotected_d3d11_count].guest_id = guest_id;
+   ctx->unprotected_d3d11_devices[ctx->unprotected_d3d11_count].device = device;
+   ctx->unprotected_d3d11_count++;
+   atomic_store_explicit(&ctx->unprotected_d3d11_count_atomic,
+                         ctx->unprotected_d3d11_count, memory_order_relaxed);
+   mtx_unlock(&ctx->ring_mutex);
+   return true;
+}
+
+void
+npt_context_on_ring_added_locked(struct npt_context *ctx)
+{
+   ctx->ring_count++;
+   if (ctx->ring_count <= 1u)
+      return;
+   ctx->multi_ring_seen = true;
+   for (uint32_t i = 0; i < ctx->unprotected_d3d11_count; i++)
+      npt_protect_d3d11_device(ctx->unprotected_d3d11_devices[i].device);
+   ctx->unprotected_d3d11_count = 0;
+   atomic_store_explicit(&ctx->unprotected_d3d11_count_atomic, 0u,
+                         memory_order_relaxed);
 }
 
 bool

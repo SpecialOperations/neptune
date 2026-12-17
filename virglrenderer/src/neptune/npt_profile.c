@@ -22,9 +22,13 @@ struct npt_profile npt_profile;
 uint64_t
 npt_profile_now_ns(void)
 {
+#if defined(__APPLE__)
+   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC, &ts);
    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 void

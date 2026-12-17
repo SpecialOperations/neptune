@@ -34,6 +34,7 @@ struct npt_ring_control {
    volatile atomic_uint *head;
    const volatile atomic_uint *tail;
    volatile atomic_uint *status;
+   volatile _Atomic uint64_t *heartbeat;
 };
 
 struct npt_ring_buffer {
@@ -105,6 +106,7 @@ struct npt_ring {
    /* Guarded by ring->mutex/cond.  64-bit to avoid wraparound. */
    uint64_t virtqueue_seqno;
    uint32_t published_head;
+   uint64_t heartbeat_seq;
    atomic_bool shared_wake;
    atomic_uint shared_wait_state;
    atomic_uint wake_gen;
@@ -180,6 +182,9 @@ npt_ring_load_head(const struct npt_ring *ring)
 {
    return atomic_load_explicit(ring->control.head, memory_order_acquire);
 }
+
+void
+npt_ring_stamp_alive(struct npt_ring *ring);
 
 static inline void
 npt_ring_set_status_bits(struct npt_ring *ring, uint32_t mask)

@@ -75,7 +75,7 @@ typedef int32_t (NPT_STDMETHODCALLTYPE *PFN_ID3D11Multithread_SetMultithreadProt
  * threads on the context orders them itself. Here each guest thread's calls run on a ring thread of their own, so
  * two threads that take turns under the game's lock still overlap on the host, and the context's state (its
  * encoder, its command chunk) is changed by both at once. Ask the library to lock. */
-static void
+void
 npt_protect_d3d11_device(void *device)
 {
    void *multithread = NULL;
@@ -87,7 +87,7 @@ npt_protect_d3d11_device(void *device)
 }
 
 static HRESULT
-npt_override_D3D11CreateDevice(UNUSED struct npt_dispatch_context *dctx,
+npt_override_D3D11CreateDevice(struct npt_dispatch_context *dctx,
                                struct npt_command_D3D11CreateDevice *args)
 {
    struct npt_d3d_library *lib = npt_renderer_get_library();
@@ -121,8 +121,14 @@ npt_override_D3D11CreateDevice(UNUSED struct npt_dispatch_context *dctx,
       args->ppDevice,
       args->pFeatureLevel,
       args->ppImmediateContext);
-   if (args->ret >= 0 && args->ppDevice && *args->ppDevice)
-      npt_protect_d3d11_device(*args->ppDevice);
+   if (args->ret >= 0 && args->ppDevice && *args->ppDevice) {
+      struct npt_context *ctx = dctx ? npt_context_from_dispatch(dctx) : NULL;
+      if (!ctx || dctx == &ctx->dispatch ||
+          !npt_context_track_unprotected_d3d11_device(
+             ctx, args->_guest_id_ppDevice, *args->ppDevice)) {
+         npt_protect_d3d11_device(*args->ppDevice);
+      }
+   }
    return args->ret;
 }
 

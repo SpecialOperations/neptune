@@ -11,6 +11,10 @@
 
 #include "util/os_misc.h"
 #include "util/os_time.h"
+#if defined(__WINE__)
+#include <errno.h>
+#include "nptunix/npt_unixlib.h"
+#endif
 #ifndef _WIN32
 #include <errno.h>
 #include <sys/resource.h>
@@ -129,12 +133,35 @@ struct npt_ring_relax_state {
 static void
 npt_ring_watchdog_poll_locked(struct npt_ring *ring, int64_t now)
 {
+   const uint64_t hb = ring->heartbeat
+      ? atomic_load_explicit(ring->heartbeat, memory_order_acquire)
+      : 0ull;
+   if (hb != 0ull) {
+      if (hb != ring->last_host_heartbeat) {
+         ring->last_host_heartbeat = hb;
+         atomic_fetch_add_explicit(&ring->watchdog_heartbeat_seq, 1u,
+                                   memory_order_release);
+         atomic_store_explicit(&ring->watchdog_last_clear_ns, now,
+                               memory_order_release);
+      } else if (atomic_load_explicit(&ring->watchdog_last_clear_ns,
+                                      memory_order_acquire) < 0) {
+         atomic_store_explicit(&ring->watchdog_last_clear_ns, now,
+                               memory_order_release);
+      }
+      return;
+   }
+
    const uint32_t owned_status =
-      atomic_load_explicit(ring->status, memory_order_seq_cst);
+      atomic_load_explicit(ring->status, memory_order_acquire);
    if (owned_status & NPT_RING_STATUS_ALIVE_BIT) {
+      int wc_ok = atomic_load_explicit(&npt_wc_atomic_ok, memory_order_relaxed);
+      if (unlikely(wc_ok < 0)) {
+         wc_ok = npt_detect_wc_atomic_ok();
+         atomic_store_explicit(&npt_wc_atomic_ok, wc_ok, memory_order_release);
+      }
       atomic_fetch_add_explicit(&ring->watchdog_heartbeat_seq, 1u,
                                 memory_order_release);
-      if (atomic_load_explicit(&npt_wc_atomic_ok, memory_order_relaxed) == 1)
+      if (wc_ok == 1)
          atomic_fetch_and_explicit(ring->status,
                                    ~(unsigned)NPT_RING_STATUS_ALIVE_BIT,
                                    memory_order_seq_cst);
@@ -283,7 +310,7 @@ npt_ring_get_layout(size_t buf_size, size_t extra_size,
    layout->head_offset = 0;
    layout->tail_offset = 64;
    layout->status_offset = 128;
-   layout->buffer_offset = 192;
+   layout->buffer_offset = 256;
    layout->buffer_size = buf_size;
    layout->extra_offset = layout->buffer_offset + buf_size;
    layout->extra_size = extra_size;
@@ -811,6 +838,29 @@ npt_ring_notify(struct npt_ring *ring)
          if (errno == ENOENT &&
              !(npt_ring_load_status(ring) & NPT_RING_STATUS_IDLE_BIT))
             return;
+      }
+   }
+#elif defined(__WINE__)
+   if (npt_ring_load_status(ring) & NPT_RING_STATUS_SHARED_WAKE_BIT) {
+      static atomic_int futex_wake_supported = -1;
+      if (atomic_load_explicit(&futex_wake_supported, memory_order_relaxed) != 0 &&
+          npt_unixlib_ensure_init() == 0) {
+         struct npt_unix_futex_wake_params p = {
+            .addr = (uint64_t)(uintptr_t)ring->tail,
+            .count = 1u,
+            .result = 0,
+         };
+         if (npt_wine_unix_call(npt_unix_futex_wake, &p) == 0) {
+            if (p.result > 0)
+               return;
+            if (p.result == 0) {
+               if (!(npt_ring_load_status(ring) & NPT_RING_STATUS_IDLE_BIT))
+                  return;
+            } else if (p.result == -ENOSYS) {
+               atomic_store_explicit(&futex_wake_supported, 0,
+                                     memory_order_relaxed);
+            }
+         }
       }
    }
 #endif
@@ -1528,6 +1578,7 @@ npt_ring_create(struct npt_device *device,
    ring->status = (volatile atomic_uint *)(base + layout->status_offset);
    /* Host writes the backend workaround-flags word here once at ring create. */
    ring->wa_word = (const volatile atomic_uint *)(base + NPT_RING_WORKAROUND_OFFSET);
+   ring->heartbeat = (const volatile _Atomic uint64_t *)(base + NPT_RING_HEARTBEAT_OFFSET);
    ring->buffer = base + layout->buffer_offset;
    ring->extra = base + layout->extra_offset;
 
@@ -1540,21 +1591,14 @@ npt_ring_create(struct npt_device *device,
    atomic_store_explicit((volatile atomic_uint *)ring->head, 0, memory_order_relaxed); /* clang: head is const for the guest */
    atomic_store_explicit(ring->tail, 0, memory_order_relaxed);
    atomic_store_explicit(ring->status, 0, memory_order_relaxed);
-
-   /* Detect once whether atomic RMWs work on the WC ring shmem here; gates the
-    * watchdog's ALIVE clear -- see npt_detect_wc_atomic_ok. */
-   if (atomic_load_explicit(&npt_wc_atomic_ok, memory_order_acquire) < 0) {
-      const int ok = npt_detect_wc_atomic_ok();
-      atomic_store_explicit(&npt_wc_atomic_ok, ok, memory_order_release);
-      npt_log("ring WC-atomic support -> %s",
-              ok ? "yes (native x86)"
-                 : "no -- watchdog ALIVE-clear disabled");
-   }
+   atomic_store_explicit((volatile _Atomic uint64_t *)ring->heartbeat, 0,
+                         memory_order_relaxed);
 
    npt_ring_lock_init(&ring->lock);
    mtx_init(&ring->watchdog_mutex, mtx_plain);
    atomic_init(&ring->watchdog_heartbeat_seq, 0);
    atomic_init(&ring->watchdog_last_clear_ns, -1);
+   ring->last_host_heartbeat = 0;
 
    npt_shmem_pool_init(&ring->reply_pool, NPT_RING_REPLY_POOL_MIN_SIZE);
 

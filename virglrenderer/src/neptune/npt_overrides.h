@@ -24,6 +24,7 @@ extern struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides;
 
 struct npt_context;
 void npt_shared_handles_fini(struct npt_context *ctx);
+void npt_protect_d3d11_device(void *device);
 
 /* ID3D12Device: the shared-HANDLE rejections plus the FEATURE_LEVELS blob
  * repack (npt_overrides_d3d12_device.c). */

@@ -25,8 +25,10 @@
  *   0:   head (host writes, guest reads)
  *   64:  tail (guest writes, host reads)
  *   128: status (host writes, guest reads; NPT_RING_STATUS_*_BIT)
- *   192: circular buffer
- *   192 + buffer_size: extra region
+ *   160: workaround flags (host writes once at ring create)
+ *   192: heartbeat (8B monotonic counter written by host monitor)
+ *   256: circular buffer
+ *   256 + buffer_size: extra region
  */
 
 /*
@@ -172,6 +174,7 @@ struct npt_ring {
    /* Host-written once at ring create: the backend workaround flags word
     * (NPT_WA_* | NPT_WA_FLAGS_PRESENT). Read by npt_host_workaround_flags(). */
    const volatile atomic_uint *wa_word;
+   const volatile _Atomic uint64_t *heartbeat;
    void *buffer;
    void *extra;
 
@@ -222,6 +225,7 @@ struct npt_ring {
    mtx_t watchdog_mutex;
    _Atomic uint64_t watchdog_heartbeat_seq;
    _Atomic int64_t watchdog_last_clear_ns;
+   uint64_t last_host_heartbeat;
 
    /* Virtqueue-seqno roundtrip counter.  Minted outside ring->lock, so
     * seqnos can enter the ring out of order; the host stores the maximum

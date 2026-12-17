@@ -243,6 +243,17 @@ struct npt_unix_alloc_obj_id_params {
    uint64_t result_id;
 };
 
+struct npt_unix_futex_wake_params {
+   uint64_t addr;
+   uint32_t count;
+   int32_t result;
+};
+
+struct npt_unix_alloc_obj_ids_params {
+   uint64_t count;
+   uint64_t base_id;
+};
+
 enum npt_unix_funcs {
    npt_unix_connect,
    npt_unix_read,
@@ -272,6 +283,8 @@ enum npt_unix_funcs {
    npt_unix_singleton_release,
    npt_unix_alloc_obj_id,
    npt_unix_wsi_present2,
+   npt_unix_futex_wake,
+   npt_unix_alloc_obj_ids,
    npt_unix_funcs_count,
 };
 

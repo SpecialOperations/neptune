@@ -98,9 +98,16 @@ npt_ring_init_control(struct npt_ring *ring, const struct npt_ring_layout *layou
    ctrl->head = get_resource_pointer(layout->resource, layout->head.begin);
    ctrl->tail = get_resource_pointer(layout->resource, layout->tail.begin);
    ctrl->status = get_resource_pointer(layout->resource, layout->status.begin);
+   ctrl->heartbeat = NULL;
+   if (layout->buffer.begin >= NPT_RING_HEARTBEAT_OFFSET + sizeof(uint64_t) &&
+       layout->status.end <= NPT_RING_HEARTBEAT_OFFSET &&
+       NPT_RING_HEARTBEAT_OFFSET + sizeof(uint64_t) <= layout->resource->size) {
+      ctrl->heartbeat = (volatile _Atomic uint64_t *)get_resource_pointer(
+         layout->resource, NPT_RING_HEARTBEAT_OFFSET);
+   }
 
-   /* head and status are host-owned: reject pre-populated values. */
-   if (*ctrl->head || *ctrl->status) {
+   /* head, status, and heartbeat are host-owned: reject pre-populated values. */
+   if (*ctrl->head || *ctrl->status || (ctrl->heartbeat && *ctrl->heartbeat)) {
       npt_log("ring: res %u head@%u=0x%08x status@%u=0x%08x tail@%u=0x%08x "
               "not zero at create (stale ring memory or aliased blob)",
               layout->resource->res_id, (unsigned)layout->head.begin,
@@ -273,11 +280,15 @@ npt_ring_wait_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
 static uint64_t
 npt_ring_now(void)
 {
+#if defined(__APPLE__)
+   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
    const uint64_t ns_per_sec = 1000000000llu;
    struct timespec now;
    if (clock_gettime(CLOCK_MONOTONIC, &now))
       return 0;
    return ns_per_sec * now.tv_sec + now.tv_nsec;
+#endif
 }
 
 /* Feedback entries owe the idle-gap poll an advance.  A fence entry
@@ -331,16 +342,30 @@ npt_ring_cond_wait_ns(struct npt_ring *ring, uint64_t ns)
 static void
 npt_ring_relax(uint32_t *iter)
 {
-   const uint32_t busy_wait_order = 4;
-   const uint32_t base_sleep_us = 10;
+   const uint32_t spin_limit = 64u;
+   const uint32_t yield_limit = 68u; /* 64 spins + 4 yields */
+   const uint32_t base_sleep_us = 10u;
 
    (*iter)++;
-   if (*iter < (1u << busy_wait_order)) {
+   if (*iter <= spin_limit) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+      __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+      return;
+   }
+   if (*iter <= yield_limit) {
       thrd_yield();
       return;
    }
 
-   const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+   const uint32_t sleep_step = *iter - yield_limit;
+   uint32_t shift = util_last_bit(sleep_step);
+   if (shift > 0)
+      shift--;
+   if (shift > 10)
+      shift = 10;
    const uint32_t us = base_sleep_us << shift;
    const struct timespec ts = {
       .tv_sec = us / 1000000,
@@ -368,6 +393,10 @@ npt_ring_submit_cmd(struct npt_ring *ring,
    npt_cs_decoder_set_buffer_stream(dec, buffer, size);
    const bool prof_enabled = npt_profile_enabled();
    npt_profile_record_read(&ring->profile, (uint32_t)size);
+   const uint32_t batch_tail = npt_ring_load_tail(ring);
+   const bool wait_ring_active =
+      atomic_load_explicit(&ring->context->wait_ring.id,
+                           memory_order_acquire) == ring->id;
 
    while (npt_cs_decoder_has_command(dec)) {
       struct npt_command_header peek;
@@ -418,12 +447,11 @@ npt_ring_submit_cmd(struct npt_ring *ring,
        * a reply was written, a sync/flush barrier crossed, >= 8 KiB progressed,
        * free ring space drops below 25%, or another ring waits on our seqno. */
       const uint32_t cur_ring_head = ring_head + (uint32_t)(dec->cur - buffer);
-      const uint32_t pending_bytes =
-         npt_ring_load_tail(ring) - ring->published_head;
+      const uint32_t pending_bytes = batch_tail - ring->published_head;
       if (ring->encoder.wrote_reply || is_reply_cmd || is_flush_cmd ||
           (uint32_t)(cur_ring_head - ring->published_head) >= 8192u ||
           pending_bytes >= (ring->buffer.size * 3u) / 4u ||
-          atomic_load_explicit(&ring->context->wait_ring.id, memory_order_acquire) == ring->id) {
+          wait_ring_active) {
          npt_ring_flush_head(ring, cur_ring_head);
       }
 
@@ -524,7 +552,7 @@ npt_ring_thread(void *arg)
                 !atomic_load_explicit(&ring->feedback_notify, memory_order_acquire) &&
                 atomic_load_explicit(&ring->wake_gen, memory_order_seq_cst) == gen_before) {
                const uint64_t timeout_ns =
-                  poll_owed ? NPT_FEEDBACK_POLL_INTERVAL_NS : (100ull * 1000 * 1000);
+                  poll_owed ? NPT_FEEDBACK_IDLE_WAIT_NS : (100ull * 1000 * 1000);
                int wrc = pfn_os_sync_wait((void *)(uintptr_t)ring->control.tail,
                                           expected_tail, sizeof(uint32_t),
                                           NPT_OS_SYNC_SHARED,
@@ -570,7 +598,7 @@ npt_ring_thread(void *arg)
             const bool wait = ring->buffer.cur == npt_ring_load_tail(ring);
             if (wait && ring->started) {
                if (poll_owed) {
-                  npt_ring_cond_wait_ns(ring, NPT_FEEDBACK_POLL_INTERVAL_NS);
+                  npt_ring_cond_wait_ns(ring, NPT_FEEDBACK_IDLE_WAIT_NS);
                } else {
                   npt_ring_cond_wait_ns(ring, 100ull * 1000 * 1000);
                }
@@ -643,12 +671,6 @@ npt_ring_thread(void *arg)
           * cost is the poll itself, and this is what bounds guest
           * GetCompletedValue latency on a quiet ring. */
          npt_feedback_poll_interval(ctx, NPT_FEEDBACK_POLL_IDLE_INTERVAL_NS);
-
-         /* Cap relax_iter while feedback is pending: GPU execution
-          * of a queued Signal lags by ms, so longer sleeps would
-          * miss the value advancing.  16 keeps the next sleep ~10 us. */
-         if (npt_ring_feedback_pending(ctx) && relax_iter > 16)
-            relax_iter = 16;
 
          const uint64_t relax_t0 =
             npt_profile_enabled() ? npt_profile_now_ns() : 0;
@@ -758,6 +780,17 @@ npt_ring_notify_feedback(struct npt_ring *ring)
 #if defined(__APPLE__)
    npt_ring_shared_wake_host(ring);
 #endif
+}
+
+void
+npt_ring_stamp_alive(struct npt_ring *ring)
+{
+   if (ring->control.heartbeat) {
+      atomic_store_explicit(ring->control.heartbeat, ++ring->heartbeat_seq,
+                            memory_order_release);
+   } else {
+      npt_ring_set_status_bits(ring, NPT_RING_STATUS_ALIVE_BIT);
+   }
 }
 
 void
@@ -923,9 +956,10 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
    mtx_lock(&ctx->ring_mutex);
    if (cmd->monitor_report_period_us) {
       ring->monitor = true;
-      npt_ring_set_status_bits(ring, NPT_RING_STATUS_ALIVE_BIT);
+      npt_ring_stamp_alive(ring);
    }
    list_addtail(&ring->head, &ctx->rings);
+   npt_context_on_ring_added_locked(ctx);
    mtx_unlock(&ctx->ring_mutex);
 
    if (cmd->monitor_report_period_us &&
@@ -938,6 +972,8 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
       npt_log("create_ring: failed to start ring monitor for ring %"
               PRIu64, cmd->ring_id);
       mtx_lock(&ctx->ring_mutex);
+      if (ctx->ring_count > 0)
+         ctx->ring_count--;
       npt_ring_destroy(ring);
       mtx_unlock(&ctx->ring_mutex);
       return false;
@@ -970,6 +1006,8 @@ npt_ring_destroy_by_id(struct npt_context *ctx, uint64_t ring_id)
 
    /* Re-take for the list_del() inside destroy. */
    mtx_lock(&ctx->ring_mutex);
+   if (ctx->ring_count > 0)
+      ctx->ring_count--;
    npt_ring_destroy(ring);
    mtx_unlock(&ctx->ring_mutex);
    return true;

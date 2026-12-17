@@ -21,14 +21,41 @@
 /* Wine PE build: ids are allocated from a process-wide counter held by
  * the unixlib so d3d11.dll / dxgi.dll (which share the single host
  * context wired up by npt_device_acquire) don't collide. */
+#define NPT_COM_ID_BATCH_SIZE 1024u
+
+static SRWLOCK g_obj_id_lock = SRWLOCK_INIT;
+static uint64_t g_obj_id_cur = 0;
+static uint64_t g_obj_id_end = 0;
+
 uint64_t
 npt_com_allocate_next_id(void)
 {
-   if (npt_unixlib_ensure_init() != 0)
+   AcquireSRWLockExclusive(&g_obj_id_lock);
+   if (likely(g_obj_id_cur < g_obj_id_end)) {
+      uint64_t id = g_obj_id_cur++;
+      ReleaseSRWLockExclusive(&g_obj_id_lock);
+      return id;
+   }
+   if (npt_unixlib_ensure_init() != 0) {
+      ReleaseSRWLockExclusive(&g_obj_id_lock);
       return 0;
-   struct npt_unix_alloc_obj_id_params p = { 0 };
-   npt_wine_unix_call(npt_unix_alloc_obj_id, &p);
-   return p.result_id;
+   }
+   struct npt_unix_alloc_obj_ids_params p = {
+      .count = NPT_COM_ID_BATCH_SIZE,
+      .base_id = 0,
+   };
+   if (npt_wine_unix_call(npt_unix_alloc_obj_ids, &p) == 0 && p.base_id != 0) {
+      g_obj_id_cur = p.base_id + 1;
+      g_obj_id_end = p.base_id + NPT_COM_ID_BATCH_SIZE;
+      uint64_t id = p.base_id;
+      ReleaseSRWLockExclusive(&g_obj_id_lock);
+      return id;
+   }
+   ReleaseSRWLockExclusive(&g_obj_id_lock);
+
+   struct npt_unix_alloc_obj_id_params sp = { 0 };
+   npt_wine_unix_call(npt_unix_alloc_obj_id, &sp);
+   return sp.result_id;
 }
 #else
 /* Monotonic guest-allocated object id. */
