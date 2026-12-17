@@ -218,6 +218,7 @@ struct npt_context {
 
    /* Same-process cross-device D3D11 shared texture token table (macOS). */
    struct npt_shared_handle_table *shared_handles;
+   _Atomic uint32_t shared_handles_count;
 
    /* Shmem-imported D3D12 heaps: heap guest id -> backing SHM
     * npt_resource, consulted on COM_RELEASE to drop that resource's

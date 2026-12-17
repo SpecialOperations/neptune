@@ -49,6 +49,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/un.h>
 #include <mach/mach.h>
 #include <servers/bootstrap.h>
@@ -89,8 +90,14 @@ struct npt_darwin_shared_texture_v3 {
    uint32_t flags;
 };
 
+#define NPT_LOCAL_SHARED_RELEASE_GRACE_NS 5000000000ull
+
 struct npt_local_shared_entry {
    uint64_t token;
+   void *owner_unk;
+   bool is_nt;
+   bool owner_released;
+   uint64_t released_ns;
    struct npt_darwin_shared_texture_v3 desc;
    bool owns_iosurf_port;
    bool owns_event_port;
@@ -138,6 +145,43 @@ npt_local_shared_entry_cleanup(struct npt_local_shared_entry *e)
    }
 }
 
+static uint64_t
+npt_shared_now_ns(void)
+{
+   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void *
+npt_shared_canonical_unk(void *obj)
+{
+   if (!obj)
+      return NULL;
+   void *unk = NULL;
+   if (NPT_FAILED(npt_com_query_interface(obj, &NPT_IID_IUnknown, &unk)) || !unk)
+      return obj;
+   npt_com_release(unk);
+   return unk;
+}
+
+static void
+npt_shared_handles_sweep_locked(struct npt_context *ctx,
+                                struct npt_shared_handle_table *t,
+                                uint64_t now_ns)
+{
+   for (uint32_t i = 0; i < t->count;) {
+      struct npt_local_shared_entry *e = &t->entries[i];
+      if (e->owner_released && now_ns >= e->released_ns &&
+          now_ns - e->released_ns >= NPT_LOCAL_SHARED_RELEASE_GRACE_NS) {
+         npt_local_shared_entry_cleanup(e);
+         t->entries[i] = t->entries[--t->count];
+      } else {
+         i++;
+      }
+   }
+   atomic_store_explicit(&ctx->shared_handles_count, t->count,
+                         memory_order_relaxed);
+}
+
 void
 npt_shared_handles_fini(struct npt_context *ctx)
 {
@@ -150,6 +194,8 @@ npt_shared_handles_fini(struct npt_context *ctx)
    mtx_destroy(&t->mutex);
    free(t);
    ctx->shared_handles = NULL;
+   atomic_store_explicit(&ctx->shared_handles_count, 0u,
+                         memory_order_relaxed);
 }
 
 static uint32_t g_npt_shared_seq = 1;
@@ -411,11 +457,26 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
 static uint64_t
 npt_shared_handles_insert(struct npt_context *ctx,
                           const struct npt_darwin_shared_texture *src,
-                          bool is_nt)
+                          bool is_nt, void *owner_unk)
 {
    struct npt_shared_handle_table *t = npt_shared_handles_ensure(ctx);
    if (!t)
       return 0;
+
+   const uint64_t now = npt_shared_now_ns();
+   mtx_lock(&t->mutex);
+   npt_shared_handles_sweep_locked(ctx, t, now);
+   if (!is_nt && owner_unk) {
+      for (uint32_t i = 0; i < t->count; i++) {
+         struct npt_local_shared_entry *e = &t->entries[i];
+         if (e->owner_unk == owner_unk && !e->is_nt && !e->owner_released) {
+            const uint64_t existing = e->token;
+            mtx_unlock(&t->mutex);
+            return existing;
+         }
+      }
+   }
+   mtx_unlock(&t->mutex);
 
    struct npt_darwin_shared_texture_v3 copy_desc;
    memset(&copy_desc, 0, sizeof(copy_desc));
@@ -458,6 +519,23 @@ npt_shared_handles_insert(struct npt_context *ctx,
    }
 
    mtx_lock(&t->mutex);
+   if (!is_nt && owner_unk) {
+      for (uint32_t i = 0; i < t->count; i++) {
+         struct npt_local_shared_entry *e = &t->entries[i];
+         if (e->owner_unk == owner_unk && !e->is_nt && !e->owner_released) {
+            const uint64_t existing = e->token;
+            mtx_unlock(&t->mutex);
+            struct npt_local_shared_entry tmp = {
+               .desc = copy_desc,
+               .owns_iosurf_port = owns_iosurf,
+               .owns_event_port = owns_event,
+            };
+            npt_local_shared_entry_cleanup(&tmp);
+            return existing;
+         }
+      }
+   }
+
    if (t->count >= NPT_LOCAL_SHARED_MAX_ENTRIES) {
       /* Evict oldest slot to prevent unbounded handle/fd accumulation. */
       npt_local_shared_entry_cleanup(&t->entries[0]);
@@ -492,16 +570,22 @@ npt_shared_handles_insert(struct npt_context *ctx,
                           : (0x40000000ull | pid_bits | seq_bits);
    struct npt_local_shared_entry *e = &t->entries[t->count++];
    e->token = token;
+   e->owner_unk = owner_unk;
+   e->is_nt = is_nt;
+   e->owner_released = false;
+   e->released_ns = 0;
    e->desc = copy_desc;
    e->owns_iosurf_port = owns_iosurf;
    e->owns_event_port = owns_event;
+   atomic_store_explicit(&ctx->shared_handles_count, t->count,
+                         memory_order_relaxed);
    mtx_unlock(&t->mutex);
    return token;
 }
 
 static bool
-npt_shared_handles_lookup(struct npt_context *ctx, uint64_t token,
-                          struct npt_darwin_shared_texture_v3 *out)
+npt_shared_handles_lookup_retained(struct npt_context *ctx, uint64_t token,
+                                   struct npt_local_shared_entry *out)
 {
    struct npt_shared_handle_table *t = ctx->shared_handles;
    if (!t || !token)
@@ -511,13 +595,90 @@ npt_shared_handles_lookup(struct npt_context *ctx, uint64_t token,
    mtx_lock(&t->mutex);
    for (uint32_t i = 0; i < t->count; i++) {
       if (t->entries[i].token == token) {
-         *out = t->entries[i].desc;
+         *out = t->entries[i];
+         out->owns_iosurf_port = false;
+         out->owns_event_port = false;
+         if (out->desc.base.fd >= 0) {
+            int dup_fd = dup(out->desc.base.fd);
+            if (dup_fd >= 0) {
+               int fdflags = fcntl(dup_fd, F_GETFD);
+               if (fdflags >= 0)
+                  fcntl(dup_fd, F_SETFD, fdflags | FD_CLOEXEC);
+            }
+            out->desc.base.fd = dup_fd;
+            if (dup_fd < 0)
+               break;
+         }
+         if (out->desc.base.version == 3u) {
+            if ((mach_port_t)out->desc.iosurface_mach_port != MACH_PORT_NULL &&
+                mach_port_mod_refs(mach_task_self(),
+                                   (mach_port_t)out->desc.iosurface_mach_port,
+                                   MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS)
+               out->owns_iosurf_port = true;
+            if ((mach_port_t)out->desc.shared_event_mach_port != MACH_PORT_NULL &&
+                mach_port_mod_refs(mach_task_self(),
+                                   (mach_port_t)out->desc.shared_event_mach_port,
+                                   MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS)
+               out->owns_event_port = true;
+         }
          found = true;
          break;
       }
    }
    mtx_unlock(&t->mutex);
    return found;
+}
+
+void
+npt_shared_handles_on_release_object(struct npt_context *ctx, void *host_obj)
+{
+   if (!ctx || !host_obj || !ctx->shared_handles)
+      return;
+   if (atomic_load_explicit(&ctx->shared_handles_count, memory_order_relaxed) == 0u)
+      return;
+
+   /* Only retire shared entries when this release drops the last host ref. */
+   const uint32_t refs = npt_com_add_ref(host_obj);
+   npt_com_release(host_obj);
+   if (refs != 2u)
+      return;
+
+   void *owner_unk = npt_shared_canonical_unk(host_obj);
+   struct npt_shared_handle_table *t = ctx->shared_handles;
+   const uint64_t now = npt_shared_now_ns();
+   mtx_lock(&t->mutex);
+   npt_shared_handles_sweep_locked(ctx, t, now);
+   for (uint32_t i = 0; i < t->count;) {
+      struct npt_local_shared_entry *e = &t->entries[i];
+      if (e->owner_unk == owner_unk) {
+         if (!e->is_nt) {
+            npt_local_shared_entry_cleanup(e);
+            t->entries[i] = t->entries[--t->count];
+            continue;
+         }
+         if (!e->owner_released) {
+            e->owner_released = true;
+            e->released_ns = now;
+         }
+      }
+      i++;
+   }
+   atomic_store_explicit(&ctx->shared_handles_count, t->count,
+                         memory_order_relaxed);
+   mtx_unlock(&t->mutex);
+}
+
+void
+npt_shared_handles_gc(struct npt_context *ctx, uint64_t now_ns)
+{
+   if (!ctx || !ctx->shared_handles)
+      return;
+   if (atomic_load_explicit(&ctx->shared_handles_count, memory_order_relaxed) == 0u)
+      return;
+   struct npt_shared_handle_table *t = ctx->shared_handles;
+   mtx_lock(&t->mutex);
+   npt_shared_handles_sweep_locked(ctx, t, now_ns);
+   mtx_unlock(&t->mutex);
 }
 
 static HRESULT
@@ -555,7 +716,9 @@ export_local_shared_handle(struct npt_dispatch_context *dctx,
       return NPT_E_INVALIDARG;
    }
 
-   uint64_t token = npt_shared_handles_insert(npt_context_from_dispatch(dctx), pod, is_nt);
+   void *owner_unk = npt_shared_canonical_unk(dxgi_resource_self);
+   uint64_t token = npt_shared_handles_insert(
+      npt_context_from_dispatch(dctx), pod, is_nt, owner_unk);
    if (!token)
       return NPT_E_FAIL;
 
@@ -581,9 +744,9 @@ open_local_shared_resource(struct npt_dispatch_context *dctx,
    if (!guest_handle || !riid || !ppResource)
       return NPT_E_INVALIDARG;
 
-   struct npt_darwin_shared_texture_v3 desc;
+   struct npt_local_shared_entry tmp;
    uint64_t token = (uint64_t)(uintptr_t)guest_handle;
-   if (!npt_shared_handles_lookup(npt_context_from_dispatch(dctx), token, &desc)) {
+   if (!npt_shared_handles_lookup_retained(npt_context_from_dispatch(dctx), token, &tmp)) {
       npt_log("shared: %s unknown token 0x%" PRIx64, method_name, token);
       return NPT_E_INVALIDARG;
    }
@@ -594,10 +757,11 @@ open_local_shared_resource(struct npt_dispatch_context *dctx,
       npt_com_vtable(d3d11_device_self),
       NPT_VTBL_ID3D11Device_OpenSharedResource);
 
-   HRESULT hr = open_shared(d3d11_device_self, (HANDLE)(uintptr_t)&desc, riid, ppResource);
+   HRESULT hr = open_shared(d3d11_device_self, (HANDLE)(uintptr_t)&tmp.desc, riid, ppResource);
    npt_log("shared: %s token=0x%" PRIx64 " (%ux%u fmt=%u) -> hr=0x%x obj=%p",
-           method_name, token, desc.base.width, desc.base.height, desc.base.dxgi_format,
-           hr, *ppResource);
+           method_name, token, tmp.desc.base.width, tmp.desc.base.height,
+           tmp.desc.base.dxgi_format, hr, *ppResource);
+   npt_local_shared_entry_cleanup(&tmp);
    return hr;
 }
 
@@ -635,6 +799,17 @@ flush_keyed_mutex_device(void *keyed_mutex_self)
 
 void
 npt_shared_handles_fini(UNUSED struct npt_context *ctx)
+{
+}
+
+void
+npt_shared_handles_on_release_object(UNUSED struct npt_context *ctx,
+                                     UNUSED void *host_obj)
+{
+}
+
+void
+npt_shared_handles_gc(UNUSED struct npt_context *ctx, UNUSED uint64_t now_ns)
 {
 }
 

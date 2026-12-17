@@ -31,8 +31,9 @@ struct npt_d3d11_texture;
  * Map shadow-staging rename ring
  * ========================================================================== */
 
-#define NPT_D3D_MAP_SLOT_INIT 1u
-#define NPT_D3D_MAP_SLOT_MAX  8u
+#define NPT_D3D_MAP_SLOT_INIT        1u
+#define NPT_D3D_MAP_SLOT_MAX         8u
+#define NPT_D3D_MAP_SLOT_MAX_STAGING 2u
 
 struct npt_d3d_map_slot {
    /* Ref into the per-device map_pool's current shmem (NULL until
@@ -54,6 +55,7 @@ struct npt_d3d_map_ring {
    struct npt_com_base *com;
    uint32_t aligned_slot_size;
    uint32_t active_count;
+   uint32_t max_slots;
    uint32_t current_slot;
    bool     is_mapped;
    uint32_t last_map_access_flags;

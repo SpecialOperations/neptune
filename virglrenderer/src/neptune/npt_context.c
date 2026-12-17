@@ -862,6 +862,11 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
    }
 
    npt_feedback_forget_orphan_signals(ctx, obj);
+   if (unlikely(atomic_load_explicit(&ctx->shared_handles_count,
+                                     memory_order_relaxed) != 0u) &&
+       (npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11RESOURCE) ||
+        npt_context_type_is(actual_type, NPT_OBJECT_TYPE_IDXGIRESOURCE)))
+      npt_shared_handles_on_release_object(ctx, obj);
    if (unlikely(npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11DEVICE)))
       npt_staging_pool_flush_device(ctx, obj);
    if (npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11TEXTURE2D) &&

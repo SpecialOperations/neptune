@@ -143,6 +143,7 @@ npt_d3d_map_ring_init(struct npt_d3d_map_ring *r, struct npt_com_base *com)
 {
    memset(r, 0, sizeof(*r));
    r->com = com;
+   r->max_slots = NPT_D3D_MAP_SLOT_MAX;
 }
 
 static bool
@@ -249,6 +250,9 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
    if (!r->aligned_slot_size)
       return 0;
 
+   const uint32_t cap =
+      (r->max_slots && r->max_slots <= NPT_D3D_MAP_SLOT_MAX)
+         ? r->max_slots : NPT_D3D_MAP_SLOT_MAX;
    const uint32_t cnt = r->active_count;
    const uint32_t next = cnt ? (r->current_slot + 1u) % cnt : 0u;
 
@@ -258,7 +262,7 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
    struct npt_ring *ring = NULL;
    if (cnt && slot->in_flight) {
       ring = slot->pending_ring ? slot->pending_ring : r->com->base.device->ring;
-      if (cnt < NPT_D3D_MAP_SLOT_MAX && npt_ring_seqno_reached(ring, slot->pending_seqno)) {
+      if (cnt < cap && npt_ring_seqno_reached(ring, slot->pending_seqno)) {
          slot->in_flight = false;
          slot->pending_ring = NULL;
       }
@@ -269,7 +273,7 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
    }
 
    /* Grow path: bring up a fresh slot at active_count. */
-   if (cnt < NPT_D3D_MAP_SLOT_MAX && alloc_slot_locked(r, cnt)) {
+   if (cnt < cap && alloc_slot_locked(r, cnt)) {
       r->current_slot = cnt;
       return cnt;
    }
@@ -733,6 +737,8 @@ npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,
    aux->sample_count = d->sample_count ? d->sample_count : 1;
    aux->sample_quality = d->sample_quality;
    aux->texture_layout = d->texture_layout;
+   aux->map_ring.max_slots = (d->usage == D3D11_USAGE_STAGING)
+      ? NPT_D3D_MAP_SLOT_MAX_STAGING : NPT_D3D_MAP_SLOT_MAX;
 }
 
 void
