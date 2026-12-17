@@ -1356,7 +1356,8 @@ npt_ring_submit_command_init(struct npt_ring *ring,
    submit->reply_size = reply_size;
    submit->enc.cur = (uint8_t *)cmd_data;
    submit->enc.end = (uint8_t *)cmd_data + cmd_size;
-   memset(&submit->dec, 0, sizeof(submit->dec));
+   if (unlikely(reply_size))
+      memset(&submit->dec, 0, sizeof(submit->dec));
    submit->reply_shmem = NULL;
    submit->reply_offset = 0;
    submit->seqno = 0;

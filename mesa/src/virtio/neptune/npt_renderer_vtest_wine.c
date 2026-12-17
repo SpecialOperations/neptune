@@ -104,7 +104,7 @@ npt_vtest_shmem_create(struct npt_renderer *r, size_t sz)
    EnterCriticalSection(&v->sock_cs);
    int fd;
    uint32_t rid = npt_vtest_vcmd_resource_create_blob(
-      &v->proto, VCMD_BLOB_TYPE_HOST3D_GUEST, VCMD_BLOB_FLAG_MAPPABLE,
+      &v->proto, VCMD_BLOB_TYPE_HOST3D, VCMD_BLOB_FLAG_MAPPABLE,
       sz, 0, &fd);
    npt_vtest_leave(v);
 
@@ -335,6 +335,9 @@ npt_renderer_create_vtest(void)
    npt_wine_install_wsi_ops(&v->base.ops);
    v->base.shmem_ops.create = npt_vtest_shmem_create;
    v->base.shmem_ops.destroy = npt_vtest_shmem_destroy;
+   /* npt_vtest_shmem_create blocks until the server replies after
+    * npt_context_create_resource has published res_id. */
+   v->base.shmem_create_host_visible = true;
 
    return &v->base;
 }

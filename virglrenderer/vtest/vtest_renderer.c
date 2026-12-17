@@ -413,7 +413,7 @@ int vtest_block_read(struct vtest_input *input, void *buf, int size)
    char *ptr = buf;
    int left;
    int ret;
-   static int savefd = -1;
+   static int savefd = -2;
 
    left = size;
    do {
@@ -426,21 +426,26 @@ int vtest_block_read(struct vtest_input *input, void *buf, int size)
       ptr += ret;
    } while (left);
 
-   if (getenv("VTEST_SAVE")) {
-      if (savefd == -1) {
+   if (unlikely(savefd == -2)) {
+      const char *save_path = getenv("VTEST_SAVE");
+      if (save_path) {
 #if defined (__FreeBSD__)
-        savefd = open(getenv("VTEST_SAVE"),
-                      O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC | O_SYNC, S_IRUSR | S_IWUSR);
-
+         savefd = open(save_path,
+                       O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC | O_SYNC, S_IRUSR | S_IWUSR);
 #else
-        savefd = open(getenv("VTEST_SAVE"),
-                      O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC | O_DSYNC, S_IRUSR | S_IWUSR);
+         savefd = open(save_path,
+                       O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC | O_DSYNC, S_IRUSR | S_IWUSR);
 #endif
          if (savefd == -1) {
             perror("error opening save file");
             exit(1);
          }
+      } else {
+         savefd = -1;
       }
+   }
+
+   if (unlikely(savefd >= 0)) {
       if (write(savefd, buf, size) != size) {
          perror("failed to save");
          exit(1);
@@ -1440,6 +1445,12 @@ int vtest_resource_create_blob(UNUSED uint32_t length_dw)
          /* Use the exported fd (e.g. render-server SHM) instead of vtest's */
          if (fd >= 0)
             close(fd);
+         if (res->iov.iov_base) {
+            virgl_renderer_resource_detach_iov(res->res_id, NULL, NULL);
+            munmap(res->iov.iov_base, res->iov.iov_len);
+            res->iov.iov_base = NULL;
+            res->iov.iov_len = 0;
+         }
          fd = export_fd;
       } else if (args.blob_mem == VIRGL_RENDERER_BLOB_MEM_HOST3D) {
          /* HOST3D must always export successfully */

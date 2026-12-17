@@ -199,10 +199,8 @@ npt_vtest_vcmd_resource_create_blob(struct npt_vtest_protocol *p,
    pkt[VTEST_HDR_SIZE + VCMD_RES_CREATE_BLOB_ID_HI] = (uint32_t)(blob_id >> 32);
    npt_vtest_proto_write(p, pkt, sizeof(pkt));
 
-   uint32_t h[VTEST_HDR_SIZE];
-   npt_vtest_proto_read(p, h, sizeof(h));
-   uint32_t res_id;
-   npt_vtest_proto_read(p, &res_id, sizeof(res_id));
+   uint32_t resp[VTEST_HDR_SIZE + 1];
+   npt_vtest_proto_read(p, resp, sizeof(resp));
    if (p->dead) {
       *out_fd = -1;
       return 0;
@@ -210,7 +208,7 @@ npt_vtest_vcmd_resource_create_blob(struct npt_vtest_protocol *p,
 
    *out_fd = p->transport->receive_fd(p->transport_ctx);
 
-   return res_id;
+   return resp[VTEST_CMD_DATA_START];
 }
 
 void

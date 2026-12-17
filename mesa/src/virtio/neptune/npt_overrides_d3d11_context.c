@@ -156,6 +156,7 @@ static struct npt_d3d11_context_aux *npt_om_writer, *npt_rs_writer;
 static struct npt_defer_ia_tracker npt_defer_ia_tracker;
 static struct list_head npt_ctx_aux_list = { &npt_ctx_aux_list, &npt_ctx_aux_list };
 static struct list_head npt_defer_pend_list = { &npt_defer_pend_list, &npt_defer_pend_list };
+static _Atomic uint32_t npt_defer_pend_count;
 static _Atomic uint64_t npt_defer_sync_epoch = 1;
 
 static void
@@ -557,6 +558,7 @@ npt_defer_pend_list_add(struct npt_d3d11_buffer_aux *aux)
    if (!aux->in_pend_list) {
       list_addtail(&aux->pend_head, &npt_defer_pend_list);
       aux->in_pend_list = true;
+      atomic_fetch_add_explicit(&npt_defer_pend_count, 1, memory_order_release);
    }
    npt_ctx_state_give();
 }
@@ -570,6 +572,7 @@ npt_defer_pend_list_remove(struct npt_d3d11_buffer_aux *aux)
    if (aux->in_pend_list) {
       list_delinit(&aux->pend_head);
       aux->in_pend_list = false;
+      atomic_fetch_sub_explicit(&npt_defer_pend_count, 1, memory_order_release);
    }
    npt_ctx_state_give();
 }
@@ -794,6 +797,7 @@ npt_defer_buffer_destroyed(void *buffer)
    if (baux && baux->in_pend_list) {
       list_delinit(&baux->pend_head);
       baux->in_pend_list = false;
+      atomic_fetch_sub_explicit(&npt_defer_pend_count, 1, memory_order_release);
    }
    list_for_each_entry(struct npt_d3d11_context_aux, c, &npt_ctx_aux_list,
                        ctx_list_head) {
@@ -818,6 +822,8 @@ npt_defer_pending(struct npt_d3d11_buffer *b)
 static void
 npt_defer_flush_all_pending(void *self)
 {
+   if (atomic_load_explicit(&npt_defer_pend_count, memory_order_acquire) == 0)
+      return;
    struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
    if (!c || !npt_defer_ctx_is_immediate(self, c))
       return;
@@ -842,6 +848,7 @@ npt_defer_flush_all_pending(void *self)
             continue;
          list_delinit(&baux->pend_head);
          baux->in_pend_list = false;
+         atomic_fetch_sub_explicit(&npt_defer_pend_count, 1, memory_order_release);
          b = (struct npt_d3d11_buffer *)baux->com;
          break;
       }
@@ -1002,6 +1009,8 @@ static void
 npt_defer_before_draw(void *self, bool indexed, UINT count, UINT start, INT base,
                       UINT instance_count, UINT start_instance, bool allow_bounded)
 {
+   if (atomic_load_explicit(&npt_defer_pend_count, memory_order_acquire) == 0)
+      return;
    struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
    if (!c || !npt_defer_ctx_is_immediate(self, c))
       return;

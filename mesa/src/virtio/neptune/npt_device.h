@@ -67,6 +67,7 @@ struct npt_device {
    struct npt_shmem_pool feedback_pool;
 
    _Atomic uint64_t next_ring_id;
+   _Atomic uint64_t next_obj_id;
 
    /* Per-thread TLS ring list.  Walked by device_destroy and by the
     * cross-ring drain barrier. */
@@ -251,6 +252,11 @@ npt_device_acquire(void);
 
 void
 npt_device_release(void);
+
+#if defined(__WINE__)
+struct npt_device *
+npt_device_peek_wine(void);
+#endif
 
 bool
 npt_device_is_shutting_down(const struct npt_device *dev);

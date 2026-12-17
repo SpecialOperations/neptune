@@ -308,6 +308,7 @@ npt_device_create(void)
    }
 
    atomic_store(&dev->next_ring_id, 1);
+   atomic_store(&dev->next_obj_id, 1);
    npt_wrapper_cache_init(&dev->wrapper_cache);
 
    mtx_init(&dev->tls_rings_mutex, mtx_plain);
@@ -552,6 +553,17 @@ npt_device_destroy(struct npt_device *dev)
  * context when forwarded across (e.g. an IDXGIAdapter handed to
  * D3D11CreateDevice). */
 
+static mtx_t g_dll_dev_mtx;
+static _Atomic int g_dll_dev_mtx_inited;
+static uint32_t g_dll_dev_refs;
+static _Atomic(struct npt_device *) g_dll_dev;
+
+struct npt_device *
+npt_device_peek_wine(void)
+{
+   return atomic_load_explicit(&g_dll_dev, memory_order_acquire);
+}
+
 struct npt_device *
 npt_device_acquire(void)
 {
@@ -561,17 +573,28 @@ npt_device_acquire(void)
    struct npt_unix_singleton_acquire_params ap = { 0 };
    npt_wine_unix_call(npt_unix_singleton_acquire, &ap);
 
-   if (!ap.won_creation)
-      return (struct npt_device *)ap.device_out;
+   struct npt_device *dev;
+   if (!ap.won_creation) {
+      dev = (struct npt_device *)ap.device_out;
+   } else {
+      /* Elected to create.  Concurrent acquirers sleep until publish. */
+      dev = npt_device_create();
 
-   /* Elected to create.  Concurrent acquirers sleep until publish. */
-   struct npt_device *dev = npt_device_create();
+      struct npt_unix_singleton_publish_params pp = {
+         .device = dev,
+         .success = dev ? 1u : 0u,
+      };
+      npt_wine_unix_call(npt_unix_singleton_publish, &pp);
+   }
 
-   struct npt_unix_singleton_publish_params pp = {
-      .device = dev,
-      .success = dev ? 1u : 0u,
-   };
-   npt_wine_unix_call(npt_unix_singleton_publish, &pp);
+   if (dev) {
+      NPT_CALL_ONCE(g_dll_dev_mtx_inited,
+                    mtx_init(&g_dll_dev_mtx, mtx_plain));
+      mtx_lock(&g_dll_dev_mtx);
+      g_dll_dev_refs++;
+      atomic_store_explicit(&g_dll_dev, dev, memory_order_release);
+      mtx_unlock(&g_dll_dev_mtx);
+   }
 
    return dev;
 }
@@ -581,6 +604,14 @@ npt_device_release(void)
 {
    if (npt_unixlib_ensure_init() != 0)
       return;
+
+   if (atomic_load_explicit(&g_dll_dev_mtx_inited, memory_order_acquire) == 2) {
+      mtx_lock(&g_dll_dev_mtx);
+      if (g_dll_dev_refs > 0 && --g_dll_dev_refs == 0)
+         atomic_store_explicit(&g_dll_dev, (struct npt_device *)NULL,
+                               memory_order_release);
+      mtx_unlock(&g_dll_dev_mtx);
+   }
 
    struct npt_unix_singleton_release_params rp = { 0 };
    npt_wine_unix_call(npt_unix_singleton_release, &rp);

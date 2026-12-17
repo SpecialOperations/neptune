@@ -313,23 +313,25 @@ static bool
 render_socket_sendmsg(struct render_socket *socket, const struct msghdr *msg)
 {
 #ifdef __APPLE__
-   enum socket_state state = SOCKET_STATE_FIRST_MSG;
+   assert(msg->msg_iovlen == 1);
+
    struct render_context_socket_header hdr = {
       .length = htonl(msg->msg_iov[0].iov_len),
    };
-   ssize_t want = sizeof(hdr);
+   struct iovec iov[2] = {
+      {
+         .iov_base = &hdr,
+         .iov_len = sizeof(hdr),
+      },
+      msg->msg_iov[0],
+   };
    struct msghdr _msg = {
-      .msg_iov =
-         &(struct iovec){
-            .iov_base = &hdr,
-            .iov_len = want,
-         },
-      .msg_iovlen = 1,
+      .msg_iov = iov,
+      .msg_iovlen = 2,
       .msg_control = msg->msg_control,
       .msg_controllen = msg->msg_controllen,
    };
-
-   assert(msg->msg_iovlen == 1);
+   size_t left = sizeof(hdr) + msg->msg_iov[0].iov_len;
 
    do {
       const ssize_t s = sendmsg(socket->fd, &_msg, MSG_NOSIGNAL);
@@ -345,25 +347,24 @@ render_socket_sendmsg(struct render_socket *socket, const struct msghdr *msg)
          return false;
       }
 
-      if (state == SOCKET_STATE_FIRST_MSG) {
-         _msg.msg_controllen = 0;
-         _msg.msg_control = NULL;
-         state = SOCKET_STATE_HEADER;
-      }
+      /* Ancillary data (SCM_RIGHTS) is transmitted on the first positive write. */
+      _msg.msg_controllen = 0;
+      _msg.msg_control = NULL;
 
-      if (s <= want) {
-         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
-         _msg.msg_iov[0].iov_len -= s;
-         want -= s;
-      }
-
-      if (!want && state == SOCKET_STATE_HEADER) {
-         want = ntohl(hdr.length);
-         _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
-         _msg.msg_iov[0].iov_len = want;
-         state = SOCKET_STATE_DATA;
-      } else if (!want && state == SOCKET_STATE_DATA) {
+      size_t sent = (size_t)s;
+      assert(sent <= left);
+      left -= sent;
+      if (!left)
          return true;
+
+      while (_msg.msg_iovlen > 0 && sent >= _msg.msg_iov[0].iov_len) {
+         sent -= _msg.msg_iov[0].iov_len;
+         _msg.msg_iov++;
+         _msg.msg_iovlen--;
+      }
+      if (_msg.msg_iovlen > 0 && sent > 0) {
+         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + sent;
+         _msg.msg_iov[0].iov_len -= sent;
       }
    } while (true);
 #else
