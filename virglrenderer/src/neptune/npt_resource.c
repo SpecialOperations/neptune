@@ -94,6 +94,7 @@ npt_trace_tex(void *resource, const char *fmt, ...)
 
 void
 npt_resource_update(struct npt_context *ctx,
+                    struct npt_cs_decoder *dec,
                     uint64_t resource_id, uint32_t subresource,
                     uint32_t row_pitch, uint32_t depth_pitch,
                     UNUSED uint32_t byte_size,
@@ -104,8 +105,9 @@ npt_resource_update(struct npt_context *ctx,
 {
    /* Recover the device and immediate context from the resource.
     * Both calls add refs that we release after UpdateSubresource. */
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
    if (!resource) {
       npt_log("resource_update: NULL resource");
       return;
@@ -118,7 +120,7 @@ npt_resource_update(struct npt_context *ctx,
     * shape. WriteToSubresource requires the resource to be mapped, and the
     * guest's no-pointer Map is local bookkeeping that never reaches the host,
     * so the bracket has to be applied here. */
-   if (npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D12RESOURCE)) {
+   if (npt_context_type_is(res_type, NPT_OBJECT_TYPE_ID3D12RESOURCE)) {
       PFN_ID3D12Resource_WriteToSubresource wts12 =
          NPT_COM_VTBL_FUNC(PFN_ID3D12Resource_WriteToSubresource,
                            npt_com_vtable(resource),
@@ -213,13 +215,14 @@ npt_resource_update(struct npt_context *ctx,
  * is would call the wrong method and report nothing.  The field still
  * selects -- a resource registered under no precise type answers to either
  * family -- and the object table only vetoes a definite contradiction. */
-static bool
-npt_resource_family_matches(struct npt_context *ctx, uint64_t resource_id,
-                            uint64_t context_id, const char *what)
+static inline bool
+npt_resource_family_matches_type(npt_object_type actual_type,
+                                 uint64_t resource_id,
+                                 uint64_t context_id, const char *what)
 {
    const npt_object_type want = context_id ? NPT_OBJECT_TYPE_ID3D11RESOURCE
                                            : NPT_OBJECT_TYPE_ID3D12RESOURCE;
-   if (npt_context_object_is(ctx, resource_id, want))
+   if (likely(npt_context_type_is(actual_type, want)))
       return true;
 
    npt_log("%s: resource 0x%" PRIx64 " is not a D3D%s resource "
@@ -298,6 +301,7 @@ npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
 
 HRESULT
 npt_resource_map(struct npt_context *ctx,
+                 struct npt_cs_decoder *dec,
                  uint64_t context_id, uint64_t resource_id,
                  uint32_t subresource, uint32_t access_flags,
                  uint32_t api_map_flags,
@@ -314,14 +318,15 @@ npt_resource_map(struct npt_context *ctx,
    *out_depth_pitch = 0;
    *out_mapped_size = 0;
 
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
    if (!resource) {
       npt_log("map_resource: NULL resource");
       return NPT_E_FAIL;
    }
-   if (!npt_resource_family_matches(ctx, resource_id, context_id,
-                                    "map_resource"))
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "map_resource"))
       return NPT_E_INVALIDARG;
 
    if (!shmem_res) {
@@ -368,8 +373,8 @@ npt_resource_map(struct npt_context *ctx,
       }
       mapped.pData = pData;
    } else {
-      void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
-                                                NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      void *imm_ctx = npt_context_lookup_object_cached(
+         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
       if (!imm_ctx) {
          npt_log("map_resource: NULL immediate context");
          return NPT_E_FAIL;
@@ -380,13 +385,13 @@ npt_resource_map(struct npt_context *ctx,
        * persistent SHM (never transient reusable map_pool slots or READ maps). */
       struct npt_d3d_library *lib = npt_renderer_get_library();
       if (lib && lib->backend == NPT_BACKEND_DXMT && lib->pfn_buffer_import_shm &&
-          npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D11BUFFER) &&
+          npt_context_type_is(res_type, NPT_OBJECT_TYPE_ID3D11BUFFER) &&
           !mip_height && !mip_depth &&
           (access_flags & NPT_MAP_ACCESS_PERSISTENT) != 0 &&
           !(access_flags & NPT_MAP_ACCESS_READ) &&
           api_map_flags == 0 &&
           shmem_res->fd_type == VIRGL_RESOURCE_FD_SHM && shmem_res->u.fd >= 0 &&
-          !getenv("NPT_DISABLE_DIRECT_MAP_POOL")) {
+          !npt_disable_direct_map_pool) {
          uint64_t direct_sz = byte_size ? byte_size : shmem_res->size - shmem_offset;
          if (direct_sz > shmem_res->size - shmem_offset)
             direct_sz = shmem_res->size - shmem_offset;
@@ -514,6 +519,7 @@ npt_resource_map(struct npt_context *ctx,
 
 HRESULT
 npt_resource_unmap(struct npt_context *ctx,
+                   struct npt_cs_decoder *dec,
                    uint64_t context_id, uint64_t resource_id,
                    uint32_t subresource,
                    struct npt_resource *shmem_res, uint32_t shmem_res_id,
@@ -522,14 +528,15 @@ npt_resource_unmap(struct npt_context *ctx,
                    uint64_t written_range_begin,
                    uint64_t written_range_end)
 {
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
    if (!resource) {
       npt_log("unmap_resource: NULL resource");
       return NPT_E_FAIL;
    }
-   if (!npt_resource_family_matches(ctx, resource_id, context_id,
-                                    "unmap_resource"))
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "unmap_resource"))
       return NPT_E_INVALIDARG;
 
    if (!shmem_res) {
@@ -559,8 +566,8 @@ npt_resource_unmap(struct npt_context *ctx,
          return NPT_E_FAIL;
       }
 
-      void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
-                                                 NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      void *imm_ctx = npt_context_lookup_object_cached(
+         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
       if (!imm_ctx) {
          npt_log("unmap_resource: NULL immediate context");
          return NPT_E_FAIL;
@@ -661,8 +668,8 @@ npt_resource_unmap(struct npt_context *ctx,
       return NPT_S_OK;
    }
 
-   void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
-                                              NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   void *imm_ctx = npt_context_lookup_object_cached(
+      ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
    if (!imm_ctx) {
       npt_log("unmap_resource: NULL immediate context");
       return NPT_E_FAIL;

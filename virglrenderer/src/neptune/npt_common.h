@@ -55,6 +55,8 @@ enum npt_debug_flags {
     * poll completion (with the actual poll_us).  Attributes guest-side
     * wsi_us stalls to real GPU work vs virtio fence propagation. */
    NPT_DEBUG_FENCE_TRACE = 1 << 1,
+   /* Track late/missed object lookups in a small diagnostic ring. */
+   NPT_DEBUG_OBJECT_DIAG = 1 << 2,
 };
 
 /* uint16_t (not enum) so the protocol generator can emit new tags
@@ -72,6 +74,12 @@ extern uint32_t npt_debug_flags;
 /* Periodic profiler dump cadence, parsed from NPT_PROFILE_PERIOD_MS.
  * Only consulted when NPT_DEBUG=profile is set. */
 extern uint32_t npt_profile_period_ms;
+
+/* Env flags parsed once in npt_debug_init(). */
+extern int npt_trace_texupd_budget;
+extern bool npt_trace_unmap_enabled;
+extern bool npt_disable_direct_map_pool;
+extern bool npt_disable_staging_pool;
 
 void
 npt_debug_init(void);

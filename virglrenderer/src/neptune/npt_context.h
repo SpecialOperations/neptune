@@ -65,16 +65,40 @@ struct npt_resource {
 
    size_t size;
 
-   /* Live ID3D12Heap imports aliasing u.data (plus any import in
-    * progress), and ring commands reading or writing it, between
-    * npt_context_pin_shm_resource and npt_context_unpin_resource.  The
-    * guest destroys a resource over the virtqueue, which waits for
-    * neither, so while this is nonzero the mapping must NOT be
-    * munmapped: destroy marks the entry `zombie` instead and the last
-    * unpin completes the free.  Both fields are guarded by
-    * resource_mutex. */
-   uint32_t pin_count;
-   bool zombie;
+   /* Upper 32 bits: slab-entry generation (nonzero while live);
+    * lower 32 bits: refcount (1 = table ownership, +1 per active pin).
+    * Destroy drops the table's ref; when refs hit 0, backing is
+    * freed and the entry returns to ctx->res_freelist. */
+   _Atomic uint64_t ref_state;
+   struct npt_resource *next_free;
+};
+
+#define NPT_FAST_OBJ_CHUNK_SHIFT 12u
+#define NPT_FAST_OBJ_CHUNK_SIZE  (1u << NPT_FAST_OBJ_CHUNK_SHIFT)
+#define NPT_FAST_OBJ_MAX_CHUNKS  256u
+#define NPT_FAST_OBJ_MAX_ID      ((uint64_t)NPT_FAST_OBJ_MAX_CHUNKS << NPT_FAST_OBJ_CHUNK_SHIFT)
+
+struct npt_fast_obj_slot {
+   _Atomic(void *) host_ptr;
+   _Atomic uint32_t type;
+   _Atomic uint32_t seq; /* even=stable, odd=mutating */
+};
+
+#define NPT_FAST_RES_CHUNK_SHIFT 12u
+#define NPT_FAST_RES_CHUNK_SIZE  (1u << NPT_FAST_RES_CHUNK_SHIFT)
+#define NPT_FAST_RES_MAX_CHUNKS  256u
+#define NPT_FAST_RES_MAX_ID      ((uint64_t)NPT_FAST_RES_MAX_CHUNKS << NPT_FAST_RES_CHUNK_SHIFT)
+
+struct npt_fast_res_slot {
+   _Atomic(struct npt_resource *) res;
+   _Atomic uint32_t res_gen;
+   _Atomic uint32_t seq; /* even=stable, odd=mutating */
+};
+
+#define NPT_RES_SLAB_SIZE 256u
+struct npt_resource_slab {
+   struct npt_resource_slab *next;
+   struct npt_resource items[NPT_RES_SLAB_SIZE];
 };
 
 struct npt_context {
@@ -121,6 +145,11 @@ struct npt_context {
 
    mtx_t resource_mutex;
    struct hash_table *resource_table;
+   _Atomic(struct npt_fast_res_slot *) fast_res_chunks[NPT_FAST_RES_MAX_CHUNKS];
+   bool fast_res_has_overflow;
+   struct npt_resource_slab *res_slabs;
+   struct npt_resource *res_freelist;
+   uint32_t res_next_gen;
 
    /* Active sync maps, keyed (resource_id, subresource); see
     * npt_sync_map_entry.  Touched only from the ring thread. */
@@ -136,9 +165,12 @@ struct npt_context {
     * Drained by COM_RELEASE and context_destroy. */
    mtx_t object_mutex;
    struct hash_table *object_table;
+   _Atomic(struct npt_fast_obj_slot *) fast_obj_chunks[NPT_FAST_OBJ_MAX_CHUNKS];
+   bool fast_obj_has_overflow;
    /* Obelisk: guest ids whose host object is NULL (a Get* that returned nothing bound, an empty array slot).
     * The guest wraps every output id it stashed; a later Set* with such an id must bind NULL, not miss. */
    struct hash_table *null_ids;
+   _Atomic uint32_t null_ids_count;
    /* Bumped (release) whenever an id leaves the table or changes type;
     * decoders compare it (acquire) to validate their private lookup
     * cache (npt_cs.h).  Registration of a NEW id never bumps it: a
@@ -272,16 +304,8 @@ npt_context_import_resource(struct npt_context *ctx,
 void
 npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id);
 
-static inline struct npt_resource *
-npt_context_get_resource(struct npt_context *ctx, uint32_t res_id)
-{
-   mtx_lock(&ctx->resource_mutex);
-   const struct hash_entry *entry =
-      _mesa_hash_table_search(ctx->resource_table, &res_id);
-   mtx_unlock(&ctx->resource_mutex);
-
-   return likely(entry) ? entry->data : NULL;
-}
+struct npt_resource *
+npt_context_get_resource(struct npt_context *ctx, uint32_t res_id);
 
 /* Look up a mapped SHM resource and pin it in one resource_mutex
  * section, for a heap import or a command that uses its mapping after
@@ -372,8 +396,18 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id);
  * npt_context_lookup_object's miss diagnostics: an id of another type is
  * an expected answer here, not a violation. */
 bool
+npt_context_type_is(npt_object_type actual, npt_object_type want);
+
+bool
 npt_context_object_is(struct npt_context *ctx, uint64_t id,
                       npt_object_type want);
+
+void *
+npt_context_lookup_object_cached(struct npt_context *ctx,
+                                 struct npt_cs_decoder *dec,
+                                 uint64_t id,
+                                 npt_object_type expected,
+                                 npt_object_type *out_actual_type);
 
 /* Returns the pointer when the registered type is compatible with
  * `expected` (exact match, or either is an ancestor of the other;

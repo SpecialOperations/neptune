@@ -193,7 +193,7 @@ struct npt_cs_decoder_saved_state {
  * every ring thread an exclusive line acquisition per handle argument.
  * Direct-mapped; flushed whole when the context's object generation moves
  * (any unregister / type change). */
-#define NPT_CS_LOOKUP_CACHE_SIZE 256u
+#define NPT_CS_LOOKUP_CACHE_SIZE 2048u
 struct npt_cs_lookup_entry {
    uint64_t id;
    void *host_ptr;

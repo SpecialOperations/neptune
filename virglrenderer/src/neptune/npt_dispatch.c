@@ -197,7 +197,7 @@ npt_dispatch_resource_update(struct npt_context *ctx,
       return;
    }
 
-   npt_resource_update(ctx, header->object_id, cmd.subresource,
+   npt_resource_update(ctx, dec, header->object_id, cmd.subresource,
                        cmd.row_pitch, cmd.depth_pitch, cmd.byte_size,
                        !!cmd.has_box,
                        cmd.box_left, cmd.box_top, cmd.box_front,
@@ -388,7 +388,7 @@ npt_dispatch_map_resource(struct npt_context *ctx,
    memset(&reply, 0, sizeof(reply));
    reply.header.cmd_type = header->cmd_type;
    reply.header.cmd_return = (uint32_t)npt_resource_map(
-      ctx, cmd.context_id, cmd.resource_id, cmd.subresource,
+      ctx, dec, cmd.context_id, cmd.resource_id, cmd.subresource,
       cmd.access_flags, cmd.api_map_flags, shmem_res, cmd.shmem_res_id,
       cmd.read_range_begin, cmd.read_range_end,
       cmd.byte_size, cmd.mip_height, cmd.mip_depth,
@@ -422,7 +422,7 @@ npt_dispatch_unmap_resource(struct npt_context *ctx,
    /* Pinned as for RESOURCE_MAP. */
    struct npt_resource *shmem_res =
       npt_context_pin_shm_resource(ctx, cmd.shmem_res_id);
-   const HRESULT hr = npt_resource_unmap(ctx, cmd.context_id,
+   const HRESULT hr = npt_resource_unmap(ctx, dec, cmd.context_id,
                                          cmd.resource_id, cmd.subresource,
                                          shmem_res, cmd.shmem_res_id,
                                          cmd.shmem_offset,

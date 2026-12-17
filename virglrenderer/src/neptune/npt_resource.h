@@ -16,12 +16,14 @@
 #include "npt_com.h"
 
 struct npt_context;
+struct npt_cs_decoder;
 struct npt_resource;
 
 /* RESOURCE_UPDATE.  `payload` points at the contiguous source bytes in
  * the decoder's stream; lifetime is the caller's responsibility. */
 void
 npt_resource_update(struct npt_context *ctx,
+                    struct npt_cs_decoder *dec,
                     uint64_t resource_id, uint32_t subresource,
                     uint32_t row_pitch, uint32_t depth_pitch,
                     uint32_t byte_size,
@@ -36,6 +38,7 @@ npt_resource_update(struct npt_context *ctx,
  * when shmem_res_id names no mapped SHM resource). */
 HRESULT
 npt_resource_map(struct npt_context *ctx,
+                 struct npt_cs_decoder *dec,
                  uint64_t context_id, uint64_t resource_id,
                  uint32_t subresource, uint32_t access_flags,
                  uint32_t api_map_flags,
@@ -52,6 +55,7 @@ npt_resource_map(struct npt_context *ctx,
  * RESOURCE_MAP. */
 HRESULT
 npt_resource_unmap(struct npt_context *ctx,
+                   struct npt_cs_decoder *dec,
                    uint64_t context_id, uint64_t resource_id,
                    uint32_t subresource,
                    struct npt_resource *shmem_res, uint32_t shmem_res_id,
