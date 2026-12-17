@@ -329,6 +329,33 @@ test_span_coalescing(void)
                                       &discard, &skipped));
    assert(ship_lo == last_lo + 256u);
    assert(ship_hi == last_lo + 512u);
+
+   /* 3. Verify 64-span capacity holds all 48 disjoint spans without eviction. */
+   struct npt_defer_tracker t64;
+   memset(&t64, 0, sizeof(t64));
+   npt_defer_tracker_on_map(&t64, true);
+   npt_defer_tracker_on_unmap(&t64, true);
+   for (uint32_t i = 0; i < 48u; i++) {
+      uint32_t lo = i * 16384u;
+      uint32_t hi = lo + 128u;
+      assert(npt_defer_tracker_plan_ship(&t64, width * 2u, lo, hi, true,
+                                         &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                         &discard, &skipped));
+      npt_defer_tracker_commit_ship(&t64, width * 2u, req_lo, req_hi, ship_lo, ship_hi, true);
+   }
+   assert(t64.exact_count == 48u);
+   npt_defer_tracker_on_map(&t64, false);
+   npt_defer_tracker_on_unmap(&t64, false);
+   for (uint32_t i = 0; i < 48u; i++) {
+      uint32_t lo = i * 16384u;
+      uint32_t hi = lo + 128u;
+      assert(!npt_defer_tracker_plan_ship(&t64, width * 2u, lo, hi, true,
+                                          &req_lo, &req_hi, &ship_lo, &ship_hi,
+                                          &discard, &skipped));
+      assert(skipped == true);
+   }
+   assert(npt_defer_indexed_is_dense(10, 45, 72));
+   assert(!npt_defer_indexed_is_dense(0, 1000, 36));
 }
 
 struct mock_defer_buf {

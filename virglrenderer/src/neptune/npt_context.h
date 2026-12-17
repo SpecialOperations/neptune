@@ -168,6 +168,30 @@ struct npt_context {
       uint32_t cap;
    } sync_maps;
 
+#define NPT_STAGING_POOL_MAX_ENTRIES 16u
+#define NPT_STAGING_POOL_MAX_BYTES   (32u * 1024u * 1024u)
+#define NPT_STAGING_POOL_IDLE_NS     (2000000000ull)
+
+   struct {
+      mtx_t mutex;
+      bool inited;
+      _Atomic uint32_t count_atomic;
+      uint32_t count;
+      uint64_t total_bytes;
+      struct {
+         void *device_unk;
+         void *tex;
+         uint32_t width;
+         uint32_t height;
+         uint32_t mip_levels;
+         uint32_t array_size;
+         uint32_t format;
+         uint32_t cpu_access_flags;
+         uint64_t est_bytes;
+         uint64_t last_used_ns;
+      } entries[NPT_STAGING_POOL_MAX_ENTRIES];
+   } staging_pool;
+
    /* Object handle table.  Maps guest-visible object_id (host COM
     * pointer cast to uint64_t) to npt_object_type, so handle lookup
     * can reject ids the guest never obtained from Create* / QI.

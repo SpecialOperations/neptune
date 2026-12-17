@@ -405,6 +405,8 @@ npt_dispatch_map_resource(struct npt_context *ctx,
    }
 }
 
+#define NPT_UNMAP_BATCH_MAX 64u
+
 static void
 npt_dispatch_unmap_resource(struct npt_context *ctx,
                             struct npt_cs_decoder *dec,
@@ -418,6 +420,71 @@ npt_dispatch_unmap_resource(struct npt_context *ctx,
                        sizeof(cmd) - sizeof(cmd.header));
    if (npt_cs_decoder_get_fatal(dec))
       return;
+
+   if (cmd.context_id && (cmd.access_flags & NPT_MAP_ACCESS_NO_OVERWRITE) &&
+       !(cmd.access_flags & NPT_MAP_ACCESS_DISCARD) &&
+       !(header->cmd_flags & NPT_CMD_FLAG_REPLY) &&
+       (size_t)(dec->end - dec->cur) >= sizeof(struct npt_cmd_unmap_resource)) {
+      struct npt_unmap_batch_item items[NPT_UNMAP_BATCH_MAX];
+      uint32_t count = 1u;
+      struct npt_resource *first_res =
+         npt_context_pin_shm_resource(ctx, cmd.shmem_res_id);
+      items[0] = (struct npt_unmap_batch_item){
+         .shmem_res = first_res,
+         .shmem_res_id = cmd.shmem_res_id,
+         .shmem_offset = cmd.shmem_offset,
+         .byte_size = cmd.byte_size,
+         .written_range_begin = cmd.written_range_begin,
+         .written_range_end = cmd.written_range_end,
+      };
+      while (count < NPT_UNMAP_BATCH_MAX &&
+             (size_t)(dec->end - dec->cur) >= sizeof(struct npt_cmd_unmap_resource)) {
+         struct npt_cmd_unmap_resource next;
+         memcpy(&next, dec->cur, sizeof(next));
+         if (next.header.cmd_type != header->cmd_type ||
+             next.header.cmd_size != sizeof(next) ||
+             (next.header.cmd_flags & NPT_CMD_FLAG_REPLY) != 0 ||
+             next.context_id != cmd.context_id ||
+             next.resource_id != cmd.resource_id ||
+             next.subresource != cmd.subresource ||
+             next.access_flags != cmd.access_flags)
+            break;
+         dec->cur += sizeof(next);
+         struct npt_resource *res =
+            (next.shmem_res_id == items[0].shmem_res_id)
+               ? first_res
+               : npt_context_pin_shm_resource(ctx, next.shmem_res_id);
+         items[count++] = (struct npt_unmap_batch_item){
+            .shmem_res = res,
+            .shmem_res_id = next.shmem_res_id,
+            .shmem_offset = next.shmem_offset,
+            .byte_size = next.byte_size,
+            .written_range_begin = next.written_range_begin,
+            .written_range_end = next.written_range_end,
+         };
+      }
+      if (count > 1u) {
+         npt_resource_unmap_batch(ctx, dec, cmd.context_id, cmd.resource_id,
+                                  cmd.subresource, cmd.access_flags, items, count);
+         for (uint32_t i = 0; i < count; i++) {
+            if (items[i].shmem_res &&
+                (i == 0 || items[i].shmem_res_id != items[0].shmem_res_id))
+               npt_context_unpin_resource(ctx, items[i].shmem_res);
+         }
+         return;
+      }
+      const HRESULT hr = npt_resource_unmap(ctx, dec, cmd.context_id,
+                                            cmd.resource_id, cmd.subresource,
+                                            first_res, cmd.shmem_res_id,
+                                            cmd.shmem_offset,
+                                            cmd.byte_size, cmd.access_flags,
+                                            cmd.written_range_begin,
+                                            cmd.written_range_end);
+      if (first_res)
+         npt_context_unpin_resource(ctx, first_res);
+      (void)hr;
+      return;
+   }
 
    /* Pinned as for RESOURCE_MAP. */
    struct npt_resource *shmem_res =

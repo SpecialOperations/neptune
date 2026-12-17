@@ -479,7 +479,7 @@ npt_resource_map(struct npt_context *ctx,
     * its atlas into a CPU-write staging texture, maps it with MAP_WRITE, adds glyphs and uploads the whole mapped
     * image; with an empty slot each upload erased the older glyphs (text disappearing, run 20261003T025108). */
    const bool keep_contents = context_id && (access_flags & NPT_MAP_ACCESS_WRITE) &&
-                              !(access_flags & NPT_MAP_ACCESS_DISCARD);
+                              !(access_flags & (NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_SKIP_READBACK));
    if ((access_flags & NPT_MAP_ACCESS_READ) || keep_contents)
       memcpy((uint8_t *)shmem_res->u.data + shmem_offset, mapped.pData,
              mapped_size);
@@ -683,4 +683,341 @@ npt_resource_unmap(struct npt_context *ctx,
 
    npt_sync_map_remove(ctx, entry);
    return NPT_S_OK;
+}
+
+HRESULT
+npt_resource_unmap_batch(struct npt_context *ctx,
+                         struct npt_cs_decoder *dec,
+                         uint64_t context_id, uint64_t resource_id,
+                         uint32_t subresource, uint32_t access_flags,
+                         const struct npt_unmap_batch_item *items,
+                         uint32_t count)
+{
+   if (!count || !context_id || !access_flags)
+      return NPT_E_INVALIDARG;
+
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
+   if (!resource)
+      return NPT_E_FAIL;
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "unmap_resource_batch"))
+      return NPT_E_INVALIDARG;
+
+   void *imm_ctx = npt_context_lookup_object_cached(
+      ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+   if (!imm_ctx)
+      return NPT_E_FAIL;
+
+   D3D11_MAP d3d11_map_type = npt_access_flags_to_d3d11_map(access_flags);
+   PFN_ID3D11DeviceContext_Map map_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Map, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Map);
+   PFN_ID3D11DeviceContext_Unmap unmap_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Unmap, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Unmap);
+
+   D3D11_MAPPED_SUBRESOURCE mapped;
+   memset(&mapped, 0, sizeof(mapped));
+   HRESULT hr = map_fn(imm_ctx, resource, subresource, d3d11_map_type, 0, &mapped);
+   if (NPT_FAILED(hr))
+      return NPT_E_FAIL;
+
+   if ((access_flags & NPT_MAP_ACCESS_WRITE) && mapped.pData) {
+      for (uint32_t i = 0; i < count; i++) {
+         const struct npt_unmap_batch_item *it = &items[i];
+         if (!it->shmem_res || (uint64_t)it->shmem_offset + it->byte_size > it->shmem_res->size)
+            continue;
+         const uint8_t *slot_src = (const uint8_t *)it->shmem_res->u.data + it->shmem_offset;
+         uint64_t bound = it->byte_size;
+         if ((uint64_t)it->shmem_offset + bound > it->shmem_res->size)
+            bound = it->shmem_res->size - it->shmem_offset;
+         uint64_t from = 0;
+         if (it->written_range_end > it->written_range_begin &&
+             it->written_range_begin != NPT_MAP_RANGE_NULL) {
+            from = it->written_range_begin < bound ? it->written_range_begin : bound;
+            if (it->written_range_end < bound)
+               bound = it->written_range_end;
+         }
+         memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
+         npt_unmap_account(access_flags, bound - from);
+      }
+   }
+
+   unmap_fn(imm_ctx, resource, subresource);
+   return NPT_S_OK;
+}
+
+static uint64_t
+npt_staging_now_ns(void)
+{
+#if defined(__APPLE__)
+   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts))
+      return 0;
+   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static void *
+npt_com_canonical_unk(void *obj)
+{
+   if (!obj)
+      return NULL;
+   void *unk = NULL;
+   if (NPT_FAILED(npt_com_query_interface(obj, &NPT_IID_IUnknown, &unk)) || !unk)
+      return obj;
+   npt_com_release(unk);
+   return unk;
+}
+
+static uint64_t
+npt_staging_est_bytes(uint32_t width, uint32_t height, uint32_t mip_levels,
+                      uint32_t array_size, DXGI_FORMAT fmt)
+{
+   uint32_t bpp = 4u;
+   switch ((int)fmt) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+   case DXGI_FORMAT_R32G32B32A32_UINT:     case DXGI_FORMAT_R32G32B32A32_SINT:
+      bpp = 16u; break;
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+   case DXGI_FORMAT_R16G16B16A16_UNORM:    case DXGI_FORMAT_R16G16B16A16_UINT:
+   case DXGI_FORMAT_R16G16B16A16_SNORM:    case DXGI_FORMAT_R16G16B16A16_SINT:
+   case DXGI_FORMAT_R32G32_TYPELESS:       case DXGI_FORMAT_R32G32_FLOAT:
+   case DXGI_FORMAT_R32G32_UINT:           case DXGI_FORMAT_R32G32_SINT:
+      bpp = 8u; break;
+   case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM:
+   case DXGI_FORMAT_R8_UINT:     case DXGI_FORMAT_R8_SNORM:
+   case DXGI_FORMAT_R8_SINT:     case DXGI_FORMAT_A8_UNORM:
+   case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+   case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+      bpp = 1u; break;
+   case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM:
+   case DXGI_FORMAT_R16_UINT:     case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT:
+   case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT:
+   case DXGI_FORMAT_B5G6R5_UNORM: case DXGI_FORMAT_B5G5R5A1_UNORM:
+   case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+   case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+   case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+   case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+   case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+      bpp = 2u; break;
+   default: break;
+   }
+   uint64_t base = (uint64_t)width * (uint64_t)height * bpp * (array_size ? array_size : 1u);
+   return mip_levels > 1u ? base + (base >> 1) : base;
+}
+
+void
+npt_staging_pool_init(struct npt_context *ctx)
+{
+   if (mtx_init(&ctx->staging_pool.mutex, mtx_plain) == thrd_success)
+      ctx->staging_pool.inited = true;
+}
+
+void
+npt_staging_pool_fini(struct npt_context *ctx)
+{
+   if (!ctx->staging_pool.inited)
+      return;
+   for (uint32_t i = 0; i < ctx->staging_pool.count; i++) {
+      if (ctx->staging_pool.entries[i].tex)
+         npt_com_release(ctx->staging_pool.entries[i].tex);
+   }
+   ctx->staging_pool.count = 0;
+   ctx->staging_pool.total_bytes = 0;
+   atomic_store_explicit(&ctx->staging_pool.count_atomic, 0u, memory_order_relaxed);
+   mtx_destroy(&ctx->staging_pool.mutex);
+   ctx->staging_pool.inited = false;
+}
+
+void *
+npt_staging_pool_acquire(struct npt_context *ctx, void *device,
+                         uint32_t width, uint32_t height,
+                         uint32_t mip_levels, uint32_t array_size,
+                         DXGI_FORMAT format, uint32_t cpu_access_flags)
+{
+   if (npt_disable_staging_pool || !ctx || !ctx->staging_pool.inited || !device)
+      return NULL;
+   if (atomic_load_explicit(&ctx->staging_pool.count_atomic, memory_order_relaxed) == 0u)
+      return NULL;
+
+   void *dev_unk = npt_com_canonical_unk(device);
+   const uint32_t mips = mip_levels ? mip_levels : 1u;
+   const uint32_t arr = array_size ? array_size : 1u;
+   void *found = NULL;
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   for (uint32_t i = ctx->staging_pool.count; i-- > 0;) {
+      if (ctx->staging_pool.entries[i].device_unk == dev_unk &&
+          ctx->staging_pool.entries[i].width == width &&
+          ctx->staging_pool.entries[i].height == height &&
+          ctx->staging_pool.entries[i].mip_levels == mips &&
+          ctx->staging_pool.entries[i].array_size == arr &&
+          ctx->staging_pool.entries[i].format == (uint32_t)format &&
+          ctx->staging_pool.entries[i].cpu_access_flags == cpu_access_flags) {
+         found = ctx->staging_pool.entries[i].tex;
+         ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[i].est_bytes;
+         ctx->staging_pool.entries[i] =
+            ctx->staging_pool.entries[--ctx->staging_pool.count];
+         atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                               ctx->staging_pool.count, memory_order_relaxed);
+         break;
+      }
+   }
+   mtx_unlock(&ctx->staging_pool.mutex);
+   return found;
+}
+
+bool
+npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id, void *tex)
+{
+   if (npt_disable_staging_pool || !ctx || !ctx->staging_pool.inited || !tex)
+      return false;
+   if (!ctx->multi_ring_seen) {
+      for (uint32_t i = 0; i < ctx->sync_maps.count; i++) {
+         if (ctx->sync_maps.entries[i].resource_id == guest_id)
+            return false;
+      }
+   }
+
+   D3D11_TEXTURE2D_DESC desc;
+   memset(&desc, 0, sizeof(desc));
+   PFN_ID3D11Texture2D_GetDesc get_desc = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11Texture2D_GetDesc, npt_com_vtable(tex),
+      NPT_VTBL_ID3D11Texture2D_GetDesc);
+   if (!get_desc)
+      return false;
+   get_desc(tex, &desc);
+
+   if (desc.Usage != D3D11_USAGE_STAGING || desc.BindFlags != 0 ||
+       desc.MiscFlags != 0 || desc.SampleDesc.Count > 1u ||
+       desc.SampleDesc.Quality != 0 || !desc.Width || !desc.Height ||
+       !desc.MipLevels || !desc.ArraySize)
+      return false;
+
+   const uint64_t est = npt_staging_est_bytes(
+      desc.Width, desc.Height, desc.MipLevels, desc.ArraySize, desc.Format);
+   if (!est || est > (NPT_STAGING_POOL_MAX_BYTES / 2u))
+      return false;
+
+   /* Only pool when the caller holds the sole host COM reference. */
+   uint32_t refs = npt_com_add_ref(tex);
+   npt_com_release(tex);
+   if (refs != 2u)
+      return false;
+
+   ID3D11Device *dev11 = NULL;
+   PFN_ID3D11DeviceChild_GetDevice get_dev = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(tex),
+      NPT_VTBL_ID3D11DeviceChild_GetDevice);
+   if (!get_dev)
+      return false;
+   get_dev(tex, &dev11);
+   if (!dev11)
+      return false;
+   void *dev_unk = npt_com_canonical_unk(dev11);
+   npt_com_release(dev11);
+
+   void *evict[NPT_STAGING_POOL_MAX_ENTRIES];
+   uint32_t evict_count = 0;
+   const uint64_t now = npt_staging_now_ns();
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   while (ctx->staging_pool.count >= NPT_STAGING_POOL_MAX_ENTRIES ||
+          (ctx->staging_pool.count > 0 &&
+           ctx->staging_pool.total_bytes + est > NPT_STAGING_POOL_MAX_BYTES)) {
+      uint32_t oldest = 0;
+      for (uint32_t i = 1; i < ctx->staging_pool.count; i++) {
+         if (ctx->staging_pool.entries[i].last_used_ns <
+             ctx->staging_pool.entries[oldest].last_used_ns)
+            oldest = i;
+      }
+      evict[evict_count++] = ctx->staging_pool.entries[oldest].tex;
+      ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[oldest].est_bytes;
+      ctx->staging_pool.entries[oldest] =
+         ctx->staging_pool.entries[--ctx->staging_pool.count];
+   }
+   uint32_t idx = ctx->staging_pool.count++;
+   ctx->staging_pool.entries[idx].device_unk = dev_unk;
+   ctx->staging_pool.entries[idx].tex = tex;
+   ctx->staging_pool.entries[idx].width = desc.Width;
+   ctx->staging_pool.entries[idx].height = desc.Height;
+   ctx->staging_pool.entries[idx].mip_levels = desc.MipLevels;
+   ctx->staging_pool.entries[idx].array_size = desc.ArraySize;
+   ctx->staging_pool.entries[idx].format = (uint32_t)desc.Format;
+   ctx->staging_pool.entries[idx].cpu_access_flags = desc.CPUAccessFlags;
+   ctx->staging_pool.entries[idx].est_bytes = est;
+   ctx->staging_pool.entries[idx].last_used_ns = now;
+   ctx->staging_pool.total_bytes += est;
+   atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                         ctx->staging_pool.count, memory_order_relaxed);
+   mtx_unlock(&ctx->staging_pool.mutex);
+
+   for (uint32_t i = 0; i < evict_count; i++)
+      npt_com_release(evict[i]);
+   return true;
+}
+
+void
+npt_staging_pool_flush_device(struct npt_context *ctx, void *device)
+{
+   if (!ctx || !ctx->staging_pool.inited || !device)
+      return;
+   if (atomic_load_explicit(&ctx->staging_pool.count_atomic, memory_order_relaxed) == 0u)
+      return;
+   void *dev_unk = npt_com_canonical_unk(device);
+   void *evict[NPT_STAGING_POOL_MAX_ENTRIES];
+   uint32_t evict_count = 0;
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   for (uint32_t i = 0; i < ctx->staging_pool.count;) {
+      if (ctx->staging_pool.entries[i].device_unk == dev_unk) {
+         evict[evict_count++] = ctx->staging_pool.entries[i].tex;
+         ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[i].est_bytes;
+         ctx->staging_pool.entries[i] =
+            ctx->staging_pool.entries[--ctx->staging_pool.count];
+      } else {
+         i++;
+      }
+   }
+   atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                         ctx->staging_pool.count, memory_order_relaxed);
+   mtx_unlock(&ctx->staging_pool.mutex);
+
+   for (uint32_t i = 0; i < evict_count; i++)
+      npt_com_release(evict[i]);
+}
+
+void
+npt_staging_pool_gc(struct npt_context *ctx, uint64_t now_ns)
+{
+   if (!ctx || !ctx->staging_pool.inited)
+      return;
+   if (atomic_load_explicit(&ctx->staging_pool.count_atomic, memory_order_relaxed) == 0u)
+      return;
+   void *evict[NPT_STAGING_POOL_MAX_ENTRIES];
+   uint32_t evict_count = 0;
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   for (uint32_t i = 0; i < ctx->staging_pool.count;) {
+      if (now_ns >= ctx->staging_pool.entries[i].last_used_ns &&
+          now_ns - ctx->staging_pool.entries[i].last_used_ns >= NPT_STAGING_POOL_IDLE_NS) {
+         evict[evict_count++] = ctx->staging_pool.entries[i].tex;
+         ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[i].est_bytes;
+         ctx->staging_pool.entries[i] =
+            ctx->staging_pool.entries[--ctx->staging_pool.count];
+      } else {
+         i++;
+      }
+   }
+   atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                         ctx->staging_pool.count, memory_order_relaxed);
+   mtx_unlock(&ctx->staging_pool.mutex);
+
+   for (uint32_t i = 0; i < evict_count; i++)
+      npt_com_release(evict[i]);
 }

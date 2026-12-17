@@ -23,6 +23,7 @@
 #include "npt_heap12.h"
 #include "npt_overrides.h"
 #include "npt_profile.h"
+#include "npt_resource.h"
 #include "npt_queue.h"
 #include "npt_ring.h"
 #include "npt_shared.h"
@@ -861,6 +862,13 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
    }
 
    npt_feedback_forget_orphan_signals(ctx, obj);
+   if (unlikely(npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11DEVICE)))
+      npt_staging_pool_flush_device(ctx, obj);
+   if (npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11TEXTURE2D) &&
+       npt_staging_pool_try_recycle(ctx, guest_id, obj)) {
+      npt_heap12_on_release_object(ctx, guest_id);
+      return;
+   }
    npt_com_release(obj);
 
    /* Only after the host library dropped the heap, and with it the
@@ -1013,6 +1021,8 @@ npt_context_create(uint32_t ctx_id,
    if (!ctx->resource_table)
       goto err_resource_table;
 
+   npt_staging_pool_init(ctx);
+
    if (mtx_init(&ctx->pending_blob_mutex, mtx_plain) != thrd_success)
       goto err_pending_blob_mutex;
 
@@ -1154,6 +1164,8 @@ npt_context_destroy(struct npt_context *ctx)
 
    npt_cs_decoder_fini(&ctx->decoder);
    npt_cs_encoder_fini(&ctx->encoder);
+
+   npt_staging_pool_fini(ctx);
 
    /* Before the resource table goes away, so a zombie held up only by
     * the import table is not freed twice. */

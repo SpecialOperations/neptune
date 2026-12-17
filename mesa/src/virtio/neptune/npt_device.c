@@ -352,6 +352,7 @@ npt_device_create(void)
    atomic_store_explicit(&dev->feedback_pool_inited, false,
                          memory_order_relaxed);
 
+   mtx_init(&dev->staging_pitch_mutex, mtx_plain);
    npt_event_init(dev);
 
    npt_log("Neptune device created successfully");
@@ -391,6 +392,61 @@ npt_device_destroy_drain_wrapper(uint64_t host_id, void *wrapper,
    npt_log("device_destroy: leaked wrapper host_id=0x%" PRIx64
            " pub_ref=%u -- forcing destroy", host_id, pub);
    npt_com_force_destroy(com);
+}
+
+bool
+npt_device_lookup_staging_pitch(struct npt_device *dev,
+                                uint32_t format,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t *out_row_pitch, uint32_t *out_depth_pitch)
+{
+   if (!dev || !mip_w || !mip_h || !mip_d)
+      return false;
+   bool hit = false;
+   mtx_lock(&dev->staging_pitch_mutex);
+   for (uint32_t i = 0; i < 128u; i++) {
+      const struct npt_staging_pitch_entry *e = &dev->staging_pitches[i];
+      if (e->row_pitch && e->format == format && e->mip_w == mip_w &&
+          e->mip_h == mip_h && e->mip_d == mip_d) {
+         *out_row_pitch = e->row_pitch;
+         *out_depth_pitch = e->depth_pitch;
+         hit = true;
+         break;
+      }
+   }
+   mtx_unlock(&dev->staging_pitch_mutex);
+   return hit;
+}
+
+void
+npt_device_record_staging_pitch(struct npt_device *dev,
+                                uint32_t format,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t row_pitch, uint32_t depth_pitch)
+{
+   if (!dev || !row_pitch || !mip_w || !mip_h || !mip_d)
+      return;
+   mtx_lock(&dev->staging_pitch_mutex);
+   for (uint32_t i = 0; i < 128u; i++) {
+      struct npt_staging_pitch_entry *e = &dev->staging_pitches[i];
+      if (e->row_pitch && e->format == format && e->mip_w == mip_w &&
+          e->mip_h == mip_h && e->mip_d == mip_d) {
+         e->row_pitch = row_pitch;
+         e->depth_pitch = depth_pitch;
+         mtx_unlock(&dev->staging_pitch_mutex);
+         return;
+      }
+   }
+   const uint32_t idx = dev->staging_pitch_next++ & 127u;
+   dev->staging_pitches[idx] = (struct npt_staging_pitch_entry){
+      .format = format,
+      .mip_w = mip_w,
+      .mip_h = mip_h,
+      .mip_d = mip_d,
+      .row_pitch = row_pitch,
+      .depth_pitch = depth_pitch,
+   };
+   mtx_unlock(&dev->staging_pitch_mutex);
 }
 
 bool
@@ -464,6 +520,7 @@ npt_device_destroy(struct npt_device *dev)
    mtx_unlock(&dev->tls_rings_mutex);
 
    npt_ring_destroy(dev->ring);
+   mtx_destroy(&dev->staging_pitch_mutex);
    mtx_destroy(&dev->pending_releases_mutex);
    mtx_destroy(&dev->instance_rings_mutex);
    mtx_destroy(&dev->tls_rings_mutex);

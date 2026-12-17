@@ -1093,7 +1093,8 @@ npt_defer_before_draw(void *self, bool indexed, UINT count, UINT start, INT base
          npt_defer_ship_bound_all(&batch, &snap, pending);
       else if (need_bounds)
          npt_defer_ship_vertices(&batch, &snap, pending, (int64_t)base + vmin,
-                                 (uint64_t)vmax - vmin + 1, false);
+                                 (uint64_t)vmax - vmin + 1,
+                                 npt_defer_indexed_is_dense(vmin, vmax, count));
    }
    npt_defer_flush_batch(&batch);
 
@@ -1200,7 +1201,36 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
    const uint32_t shmem_total = npt_d3d11_texture_get_shmem_size(t);
    const uint32_t cached_rp   = npt_d3d11_texture_get_cached_row_pitch(t);
    const uint32_t cached_dp   = npt_d3d11_texture_get_cached_depth_pitch(t);
-   const bool can_async = (cached_rp != 0) &&
+   const uint32_t cached_sub  = npt_d3d11_texture_get_cached_pitch_subresource(t);
+   const bool is_staging = (npt_d3d11_texture_get_usage(t) == D3D11_USAGE_STAGING);
+   const bool staging_fresh_write =
+      is_staging && MapType == D3D11_MAP_WRITE &&
+      npt_d3d11_texture_sub_is_fresh(t, Subresource);
+   uint32_t mip_w = 0, mip_h = 0, mip_d = 0;
+   npt_d3d11_texture_get_mip_dimensions_full(t, Subresource, &mip_w, &mip_h, &mip_d);
+   struct npt_device *dev = npt_com_self_device(self);
+   const DXGI_FORMAT fmt = npt_d3d11_texture_get_format(t);
+
+   if (staging_fresh_write && dev) {
+      uint32_t learned_rp = 0, learned_dp = 0;
+      if (npt_device_lookup_staging_pitch(dev, (uint32_t)fmt, mip_w, mip_h, mip_d,
+                                          &learned_rp, &learned_dp)) {
+         const uint32_t byte_size =
+            npt_d3d11_texture_get_subresource_byte_size(t, Subresource, learned_rp);
+         if (byte_size && byte_size <= per_slot) {
+            npt_d3d11_texture_rotate_slot(t);
+            const uint32_t slot = npt_d3d11_texture_get_current_slot(t);
+            pMappedResource->pData = npt_d3d11_texture_slot_ptr(t, slot);
+            pMappedResource->RowPitch = learned_rp;
+            pMappedResource->DepthPitch = learned_dp;
+            npt_d3d11_texture_set_mapped_state(t, Subresource, learned_rp,
+                                               byte_size, NPT_MAP_ACCESS_WRITE);
+            return NPT_S_OK;
+         }
+      }
+   }
+
+   const bool can_async = (cached_rp != 0) && (cached_sub == Subresource) &&
       (MapType == D3D11_MAP_WRITE_DISCARD ||
        MapType == D3D11_MAP_WRITE_NO_OVERWRITE);
 
@@ -1229,13 +1259,14 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
    uint64_t resource_id = ((struct npt_com_base *)t)->base.id;
    npt_d3d11_texture_set_current_slot(t, 0);
 
-   uint32_t mip_h = 0, mip_d = 0;
-   npt_d3d11_texture_get_mip_dimensions(t, Subresource, &mip_h, &mip_d);
+   uint32_t access_flags = npt_d3d11_map_to_access_flags(MapType);
+   if (staging_fresh_write)
+      access_flags |= NPT_MAP_ACCESS_SKIP_READBACK;
 
    uint32_t row_pitch = 0, depth_pitch = 0;
    HRESULT hr = npt_dispatch_resource_map(
       npt_com_self_ring(self), context_id, resource_id, Subresource,
-      npt_d3d11_map_to_access_flags(MapType), MapFlags,
+      access_flags, MapFlags,
       npt_d3d11_texture_get_map_shmem_res_id(t),
       /*byte_size=*/per_slot,
       mip_h, mip_d,
@@ -1258,9 +1289,12 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
       return NPT_E_FAIL;
    }
 
+   if (is_staging && dev)
+      npt_device_record_staging_pitch(dev, (uint32_t)fmt, mip_w, mip_h, mip_d,
+                                      row_pitch, depth_pitch);
    /* RowPitch is stable per (resource, subresource); pitch drift
     * would trip the byte_size > per_slot guard above. */
-   npt_d3d11_texture_set_cached_pitches(t, row_pitch, depth_pitch);
+   npt_d3d11_texture_set_cached_pitches(t, Subresource, row_pitch, depth_pitch);
 
    pMappedResource->pData = npt_d3d11_texture_shmem_ptr(t);
    pMappedResource->RowPitch = row_pitch;
@@ -1337,6 +1371,9 @@ ctx_Unmap_texture(void *self, struct npt_d3d11_texture *t)
          /*access_flags=*/0);
    }
 
+   if ((access_flags & NPT_MAP_ACCESS_WRITE) || !access_flags)
+      npt_d3d11_texture_mark_sub_written(
+         t, npt_d3d11_texture_get_last_map_subresource(t));
    npt_d3d11_texture_clear_mapped_state(t);
 }
 
@@ -1409,6 +1446,8 @@ ctx_CopySubresourceRegion_override(void *self, ID3D11Resource *pDstResource, UIN
    ctx_flush_mapped_source(self, pSrcResource);
    ctx_flush_mapped_source(self, pDstResource);
    npt_defer_invalidate_dst_buffer(self, pDstResource);
+   { struct npt_d3d11_texture *dst_tex = npt_d3d11_texture_cast(pDstResource);
+     if (dst_tex) npt_d3d11_texture_mark_host_dirty(dst_tex); }
    npt_id3d11devicecontext_default_CopySubresourceRegion(self, pDstResource, DstSubresource, DstX, DstY, DstZ,
                                                          pSrcResource, SrcSubresource, pSrcBox);
 }
@@ -1421,6 +1460,8 @@ ctx_CopySubresourceRegion1_override(void *self, ID3D11Resource *pDstResource, UI
    ctx_flush_mapped_source(self, pSrcResource);
    ctx_flush_mapped_source(self, pDstResource);
    npt_defer_invalidate_dst_buffer(self, pDstResource);
+   { struct npt_d3d11_texture *dst_tex = npt_d3d11_texture_cast(pDstResource);
+     if (dst_tex) npt_d3d11_texture_mark_host_dirty(dst_tex); }
    npt_id3d11devicecontext1_default_CopySubresourceRegion1(self, pDstResource, DstSubresource, DstX, DstY, DstZ,
                                                            pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
 }
@@ -1445,7 +1486,20 @@ ctx_CopyResource_override(void *self, ID3D11Resource *pDstResource, ID3D11Resour
    ctx_flush_mapped_source(self, pSrcResource);
    ctx_flush_mapped_source(self, pDstResource);
    npt_defer_invalidate_dst_buffer(self, pDstResource);
+   { struct npt_d3d11_texture *dst_tex = npt_d3d11_texture_cast(pDstResource);
+     if (dst_tex) npt_d3d11_texture_mark_host_dirty(dst_tex); }
    npt_id3d11devicecontext_default_CopyResource(self, pDstResource, pSrcResource);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_ResolveSubresource_override(void *self, ID3D11Resource *pDstResource, UINT DstSubresource,
+                                ID3D11Resource *pSrcResource, UINT SrcSubresource, DXGI_FORMAT Format)
+{
+   struct npt_d3d11_texture *dst_tex = npt_d3d11_texture_cast(pDstResource);
+   if (dst_tex)
+      npt_d3d11_texture_mark_host_dirty(dst_tex);
+   npt_id3d11devicecontext_default_ResolveSubresource(self, pDstResource, DstSubresource,
+                                                      pSrcResource, SrcSubresource, Format);
 }
 
 static void NPT_STDMETHODCALLTYPE
@@ -1718,6 +1772,7 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
    } else {
       struct npt_d3d11_texture *t = npt_d3d11_texture_cast(pDstResource);
       if (t) {
+         npt_d3d11_texture_mark_host_dirty(t);
          if (pDstBox) {
             /* Dimension from aux: depth>1 => 3D, height>1 => 2D, else 1D. */
             uint32_t tex_h = 0, tex_d = 0;
@@ -1903,14 +1958,12 @@ ctx_CopyStructureCount_override(void *self, ID3D11Buffer *pDstBuffer,
 static void NPT_STDMETHODCALLTYPE
 ctx_Flush_override(void *self)
 {
-   npt_defer_on_gpu_sync();
    npt_id3d11devicecontext_default_Flush(self);
 }
 
 static void NPT_STDMETHODCALLTYPE
 ctx3_Flush1_override(void *self, D3D11_CONTEXT_TYPE ContextType, HANDLE hEvent)
 {
-   npt_defer_on_gpu_sync();
    npt_id3d11devicecontext3_default_Flush1(self, ContextType, hEvent);
 }
 
@@ -2011,6 +2064,7 @@ npt_overrides_d3d11_context_init(void)
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(CopySubresourceRegion, ctx_CopySubresourceRegion_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT1(CopySubresourceRegion1, ctx_CopySubresourceRegion1_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(CopyResource, ctx_CopyResource_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(ResolveSubresource, ctx_ResolveSubresource_override);
    npt_d3d11_buffer_destroy_hook = npt_defer_buffer_destroyed;
    NPT_REGISTER_OVERRIDE(id3d11device,  CreateInputLayout, dev_CreateInputLayout_override);
    NPT_REGISTER_OVERRIDE(id3d11device1, CreateInputLayout, dev_CreateInputLayout_override);

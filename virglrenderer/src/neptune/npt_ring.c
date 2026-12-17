@@ -59,6 +59,7 @@ npt_zerocopy_init(void)
 #include "npt_feedback.h"  /* NPT_FEEDBACK_POLL_INTERVAL_NS */
 #include "npt_library.h"   /* struct npt_d3d_library (workaround_flags) */
 #include "npt_profile.h"
+#include "npt_resource.h"
 #include "npt_dispatch.h"
 #include "neptune-protocol/npt_protocol_host_dispatch.h"
 
@@ -527,7 +528,9 @@ npt_ring_thread(void *arg)
       /* An empty ring past the idle timeout waits; feedback decides only
        * whether the wait is bounded by the poll cadence. */
       bool notified = false;
-      if (npt_ring_now() >= last_submit + ring->idle_timeout) {
+      const uint64_t loop_now = npt_ring_now();
+      if (loop_now >= last_submit + ring->idle_timeout) {
+         npt_staging_pool_gc(ctx, loop_now);
          const uint64_t idle_t0 =
             npt_profile_enabled() ? npt_profile_now_ns() : 0;
 

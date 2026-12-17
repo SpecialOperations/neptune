@@ -255,6 +255,7 @@ struct npt_cmd_resource_update {
 #define NPT_MAP_ACCESS_NO_OVERWRITE  0x8u
 #define NPT_MAP_ACCESS_PERSISTENT    0x10u /* D3D12: persistent map */
 #define NPT_MAP_ACCESS_NO_GPU_SYNC   0x20u /* D3D12 */
+#define NPT_MAP_ACCESS_SKIP_READBACK (1u << 16)
 
 /* Synchronous: the host Map can block on GPU sync; the guest
  * spin-waits on the ring head for the reply.

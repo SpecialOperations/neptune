@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define NPT_DEFER_MAX_SPANS      16u
+#define NPT_DEFER_MAX_SPANS      64u
 #define NPT_DEFER_COALESCE_GAP   4096u
 #define NPT_DEFER_BATCH_SIZE     8u
 #define NPT_DEFER_MAX_IA_DEVICES 32u
@@ -590,6 +590,15 @@ npt_defer_slot_needs_instance0(bool il_known, bool has_instanced_elements,
        (!has_instanced_elements || !(instanced_slots & (1u << slot))))
       return false;
    return !slot_ships_vertices || !count || first != 0;
+}
+
+static inline bool
+npt_defer_indexed_is_dense(uint32_t vmin, uint32_t vmax, uint32_t index_count)
+{
+   if (vmax < vmin || !index_count)
+      return false;
+   const uint64_t span = (uint64_t)vmax - (uint64_t)vmin + 1ull;
+   return span <= (uint64_t)index_count;
 }
 
 static inline bool

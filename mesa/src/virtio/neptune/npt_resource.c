@@ -940,6 +940,26 @@ npt_d3d11_texture_get_mip_dimensions(const struct npt_d3d11_texture *t,
    if (out_depth)  *out_depth  = mip_dim(aux->depth,  mip);
 }
 
+void
+npt_d3d11_texture_get_mip_dimensions_full(const struct npt_d3d11_texture *t,
+                                          uint32_t subresource,
+                                          uint32_t *out_width,
+                                          uint32_t *out_height,
+                                          uint32_t *out_depth)
+{
+   const struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (!aux) {
+      if (out_width)  *out_width  = 0;
+      if (out_height) *out_height = 0;
+      if (out_depth)  *out_depth  = 0;
+      return;
+   }
+   const uint32_t mip = texture_subresource_mip(aux, subresource);
+   if (out_width)  *out_width  = mip_dim(aux->width,  mip);
+   if (out_height) *out_height = mip_dim(aux->height, mip);
+   if (out_depth)  *out_depth  = mip_dim(aux->depth,  mip);
+}
+
 uint32_t
 npt_d3d11_texture_get_bytes_per_pixel(const struct npt_d3d11_texture *t)
 {
@@ -1071,12 +1091,43 @@ uint32_t npt_d3d11_texture_get_cached_row_pitch(const struct npt_d3d11_texture *
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->cached_row_pitch : 0; }
 uint32_t npt_d3d11_texture_get_cached_depth_pitch(const struct npt_d3d11_texture *t)
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->cached_depth_pitch : 0; }
+uint32_t npt_d3d11_texture_get_cached_pitch_subresource(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->cached_pitch_subresource : 0; }
 
 void npt_d3d11_texture_set_cached_pitches(struct npt_d3d11_texture *t,
+                                          uint32_t subresource,
                                           uint32_t row_pitch, uint32_t depth_pitch)
 {
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux) return;
+   aux->cached_pitch_subresource = subresource;
    aux->cached_row_pitch = row_pitch;
    aux->cached_depth_pitch = depth_pitch;
+}
+
+bool npt_d3d11_texture_is_host_dirty(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->host_dirty_from_gpu : true; }
+
+void npt_d3d11_texture_mark_host_dirty(struct npt_d3d11_texture *t)
+{
+   struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (aux) aux->host_dirty_from_gpu = true;
+}
+
+bool npt_d3d11_texture_sub_is_fresh(const struct npt_d3d11_texture *t, uint32_t subresource)
+{
+   const struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (!aux || aux->host_dirty_from_gpu || subresource >= 64u)
+      return false;
+   return (aux->cpu_written_sub_mask & (1ull << subresource)) == 0ull;
+}
+
+void npt_d3d11_texture_mark_sub_written(struct npt_d3d11_texture *t, uint32_t subresource)
+{
+   struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (!aux) return;
+   if (subresource < 64u)
+      aux->cpu_written_sub_mask |= (1ull << subresource);
+   else
+      aux->host_dirty_from_gpu = true;
 }

@@ -38,6 +38,7 @@
 #include "npt_context.h"
 #include "npt_library.h"
 #include "npt_renderer.h"
+#include "npt_resource.h"
 
 #include <stddef.h>
 #include <stdlib.h>
@@ -645,10 +646,26 @@ npt_shared_handles_fini(UNUSED struct npt_context *ctx)
 
 static HRESULT
 override_ID3D11Device_CreateTexture2D(
-   UNUSED struct npt_dispatch_context *ctx,
+   struct npt_dispatch_context *ctx,
    struct npt_command_ID3D11Device_CreateTexture2D *args,
    PFN_ID3D11Device_CreateTexture2D original)
 {
+   if (ctx && args->pDesc && !args->pInitialData && args->ppTexture2D &&
+       args->pDesc->Usage == D3D11_USAGE_STAGING &&
+       args->pDesc->BindFlags == 0 && args->pDesc->MiscFlags == 0 &&
+       args->pDesc->SampleDesc.Count <= 1u &&
+       args->pDesc->SampleDesc.Quality == 0 && args->pDesc->MipLevels > 0) {
+      void *cached = npt_staging_pool_acquire(
+         npt_context_from_dispatch(ctx), args->_self,
+         args->pDesc->Width, args->pDesc->Height,
+         args->pDesc->MipLevels, args->pDesc->ArraySize,
+         args->pDesc->Format, args->pDesc->CPUAccessFlags);
+      if (cached) {
+         *args->ppTexture2D = (ID3D11Texture2D *)cached;
+         args->ret = 0;
+         return args->ret;
+      }
+   }
 #ifdef __APPLE__
    if (args->pDesc && (args->pDesc->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) {
       D3D11_TEXTURE2D_DESC desc = *args->pDesc;
@@ -668,10 +685,32 @@ override_ID3D11Device_CreateTexture2D(
 
 static HRESULT
 override_ID3D11Device3_CreateTexture2D1(
-   UNUSED struct npt_dispatch_context *ctx,
+   struct npt_dispatch_context *ctx,
    struct npt_command_ID3D11Device3_CreateTexture2D1 *args,
    PFN_ID3D11Device3_CreateTexture2D1 original)
 {
+   if (ctx && args->pDesc1 && !args->pInitialData && args->ppTexture2D &&
+       args->pDesc1->Usage == D3D11_USAGE_STAGING &&
+       args->pDesc1->BindFlags == 0 && args->pDesc1->MiscFlags == 0 &&
+       args->pDesc1->TextureLayout == 0 &&
+       args->pDesc1->SampleDesc.Count <= 1u &&
+       args->pDesc1->SampleDesc.Quality == 0 && args->pDesc1->MipLevels > 0) {
+      void *cached = npt_staging_pool_acquire(
+         npt_context_from_dispatch(ctx), args->_self,
+         args->pDesc1->Width, args->pDesc1->Height,
+         args->pDesc1->MipLevels, args->pDesc1->ArraySize,
+         args->pDesc1->Format, args->pDesc1->CPUAccessFlags);
+      if (cached) {
+         void *tex1 = NULL;
+         if (!NPT_FAILED(npt_com_query_interface(cached, &NPT_IID_ID3D11Texture2D1, &tex1)) && tex1) {
+            npt_com_release(cached);
+            *args->ppTexture2D = (ID3D11Texture2D1 *)tex1;
+            args->ret = 0;
+            return args->ret;
+         }
+         npt_com_release(cached);
+      }
+   }
 #ifdef __APPLE__
    if (args->pDesc1 && (args->pDesc1->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) {
       D3D11_TEXTURE2D_DESC1 desc = *args->pDesc1;

@@ -64,4 +64,32 @@ npt_resource_unmap(struct npt_context *ctx,
                    uint64_t written_range_begin,
                    uint64_t written_range_end);
 
+struct npt_unmap_batch_item {
+   struct npt_resource *shmem_res;
+   uint32_t shmem_res_id;
+   uint32_t shmem_offset;
+   uint64_t byte_size;
+   uint64_t written_range_begin;
+   uint64_t written_range_end;
+};
+
+HRESULT
+npt_resource_unmap_batch(struct npt_context *ctx,
+                         struct npt_cs_decoder *dec,
+                         uint64_t context_id, uint64_t resource_id,
+                         uint32_t subresource, uint32_t access_flags,
+                         const struct npt_unmap_batch_item *items,
+                         uint32_t count);
+
+void npt_staging_pool_init(struct npt_context *ctx);
+void npt_staging_pool_fini(struct npt_context *ctx);
+void *npt_staging_pool_acquire(struct npt_context *ctx, void *device,
+                               uint32_t width, uint32_t height,
+                               uint32_t mip_levels, uint32_t array_size,
+                               DXGI_FORMAT format, uint32_t cpu_access_flags);
+bool npt_staging_pool_try_recycle(struct npt_context *ctx,
+                                  uint64_t guest_id, void *tex);
+void npt_staging_pool_flush_device(struct npt_context *ctx, void *device);
+void npt_staging_pool_gc(struct npt_context *ctx, uint64_t now_ns);
+
 #endif /* NPT_RESOURCE_H */

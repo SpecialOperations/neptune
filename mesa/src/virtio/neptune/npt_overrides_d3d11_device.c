@@ -235,8 +235,11 @@ finish_create_texture(void *self,
    struct npt_d3d11_texture *t = (struct npt_d3d11_texture *)
       npt_com_get_or_wrap_or_release(dev, iid, raw_id,
                                      (struct npt_com_base *)self);
-   if (t && npt_d3d11_texture_cast(t))
+   if (t && npt_d3d11_texture_cast(t)) {
       npt_d3d11_texture_set_desc(t, desc);
+      if (pInitialData)
+         npt_d3d11_texture_mark_host_dirty(t);
+   }
    if (out_resource) {
       *out_resource = t;
    } else if (t) {

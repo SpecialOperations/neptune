@@ -113,8 +113,31 @@ struct npt_device {
    /* Set at the start of npt_device_destroy.  See sc_wsi_stop for the
     * one path that consumes it (skip an INFINITE thread join that can
     * stall on a server-side-closed X11 connection). */
+   mtx_t staging_pitch_mutex;
+   struct npt_staging_pitch_entry {
+      uint32_t format;
+      uint32_t mip_w;
+      uint32_t mip_h;
+      uint32_t mip_d;
+      uint32_t row_pitch;
+      uint32_t depth_pitch;
+   } staging_pitches[128];
+   uint32_t staging_pitch_next;
+
    _Atomic bool shutting_down;
 };
+
+bool
+npt_device_lookup_staging_pitch(struct npt_device *dev,
+                                uint32_t format,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t *out_row_pitch, uint32_t *out_depth_pitch);
+
+void
+npt_device_record_staging_pitch(struct npt_device *dev,
+                                uint32_t format,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t row_pitch, uint32_t depth_pitch);
 
 /*
  * Primary-ring size:

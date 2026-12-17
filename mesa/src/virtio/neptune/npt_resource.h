@@ -244,8 +244,14 @@ uint32_t npt_d3d11_texture_get_last_map_access_flags(const struct npt_d3d11_text
  * wire trip and Unmap fires async. */
 uint32_t npt_d3d11_texture_get_cached_row_pitch(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_cached_depth_pitch(const struct npt_d3d11_texture *t);
+uint32_t npt_d3d11_texture_get_cached_pitch_subresource(const struct npt_d3d11_texture *t);
 void npt_d3d11_texture_set_cached_pitches(struct npt_d3d11_texture *t,
+                                          uint32_t subresource,
                                           uint32_t row_pitch, uint32_t depth_pitch);
+bool npt_d3d11_texture_is_host_dirty(const struct npt_d3d11_texture *t);
+void npt_d3d11_texture_mark_host_dirty(struct npt_d3d11_texture *t);
+bool npt_d3d11_texture_sub_is_fresh(const struct npt_d3d11_texture *t, uint32_t subresource);
+void npt_d3d11_texture_mark_sub_written(struct npt_d3d11_texture *t, uint32_t subresource);
 
 uint32_t npt_d3d11_texture_get_subresource_byte_size(const struct npt_d3d11_texture *t,
                                                      uint32_t subresource,
@@ -264,6 +270,11 @@ void npt_d3d11_texture_get_mip_dimensions(const struct npt_d3d11_texture *t,
                                           uint32_t subresource,
                                           uint32_t *out_height,
                                           uint32_t *out_depth);
+void npt_d3d11_texture_get_mip_dimensions_full(const struct npt_d3d11_texture *t,
+                                               uint32_t subresource,
+                                               uint32_t *out_width,
+                                               uint32_t *out_height,
+                                               uint32_t *out_depth);
 
 /* 0 = unknown / unsupported format. */
 uint32_t npt_d3d11_texture_get_bytes_per_pixel(const struct npt_d3d11_texture *t);
@@ -331,6 +342,9 @@ struct npt_d3d11_texture_aux {
    /* Pitches from the first sync MAP_RESOURCE; reused by the
     * WRITE_DISCARD / WRITE_NO_OVERWRITE fast path. */
    uint32_t cached_row_pitch, cached_depth_pitch;
+   uint32_t cached_pitch_subresource;
+   bool host_dirty_from_gpu;
+   uint64_t cpu_written_sub_mask;
    /* Per-Map state for the matching Unmap. */
    uint32_t last_map_subresource;
    uint32_t last_map_row_pitch;
