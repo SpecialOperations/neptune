@@ -224,11 +224,17 @@ finish_create_texture(void *self,
    const uint64_t raw_id  = (uint64_t)(uintptr_t)raw;
 
    if (pInitialData) {
-      const uint32_t mips = desc->mip_levels ? desc->mip_levels : 1u;
+      const uint32_t eff_h =
+         npt_d3d11_texture_effective_height(desc->dimension, desc->height);
+      const uint32_t eff_d =
+         npt_d3d11_texture_effective_depth(desc->dimension, desc->depth);
+      const uint32_t mips = npt_d3d11_texture_calc_mip_levels(
+         desc->dimension, desc->width, eff_h, eff_d,
+         desc->sample_count, desc->mip_levels);
       const uint32_t arr  = desc->array_size ? desc->array_size : 1u;
       npt_upload_texture_initial_data(dev, raw_id,
                                       pInitialData, mips * arr,
-                                      desc->width, desc->height, desc->depth,
+                                      desc->width, eff_h, eff_d,
                                       mips, desc->format);
    }
 

@@ -17,6 +17,7 @@
 #include "npt_com.h"
 #include "npt_context.h"
 #include "npt_transport_defs.h"
+#include "npt_texture_copy.h"
 #include "npt_library.h"
 #include "npt_renderer.h"
 
@@ -607,39 +608,15 @@ npt_resource_unmap(struct npt_context *ctx,
             const uint32_t guest_dp = (uint32_t)(written_range_begin >> 32);
             const uint32_t rows = (uint32_t)(written_range_end & 0xffffffffu);
             const uint32_t depth = (uint32_t)(written_range_end >> 32);
-            if (guest_rp && rows &&
-                (mapped.RowPitch != guest_rp ||
-                 (depth > 1u && guest_dp && mapped.DepthPitch &&
-                  mapped.DepthPitch != guest_dp))) {
-               const uint32_t d_cnt = depth ? depth : 1u;
-               const uint32_t copy_row =
-                  guest_rp < mapped.RowPitch ? guest_rp : mapped.RowPitch;
-               const uint64_t src_dp =
-                  guest_dp ? (uint64_t)guest_dp : (uint64_t)guest_rp * rows;
-               const uint64_t dst_dp =
-                  mapped.DepthPitch ? (uint64_t)mapped.DepthPitch
-                                    : (uint64_t)mapped.RowPitch * rows;
-               uint64_t copied = 0;
-               for (uint32_t z = 0; z < d_cnt; z++) {
-                  for (uint32_t y = 0; y < rows; y++) {
-                     const uint64_t src_off =
-                        (uint64_t)z * src_dp + (uint64_t)y * guest_rp;
-                     if (src_off + copy_row > bound)
-                        break;
-                     const uint64_t dst_off =
-                        (uint64_t)z * dst_dp + (uint64_t)y * mapped.RowPitch;
-                     memcpy((uint8_t *)mapped.pData + dst_off,
-                            slot_src + src_off, copy_row);
-                     copied += copy_row;
-                  }
-               }
-               if (unlikely(npt_trace_unmap_enabled))
-                  npt_unmap_account(access_flags, copied);
-            } else {
-               memcpy(mapped.pData, slot_src, (size_t)bound);
-               if (unlikely(npt_trace_unmap_enabled))
-                  npt_unmap_account(access_flags, bound);
-            }
+            const bool is_1d_or_2d =
+               res_type == NPT_OBJECT_TYPE_ID3D11TEXTURE1D ||
+               res_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D ||
+               res_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1;
+            const uint64_t copied = npt_copy_texture_pitch_unmap(
+               mapped.pData, mapped.RowPitch, mapped.DepthPitch,
+               slot_src, bound, guest_rp, guest_dp, rows, depth, is_1d_or_2d);
+            if (unlikely(npt_trace_unmap_enabled))
+               npt_unmap_account(access_flags, copied);
          } else {
             /* Obelisk: a D3D11 rename replay may name the byte range the guest needs shipped (deferred dynamic
              * vertex/index buffers); only that range is copied, at the same offset. 0/0 means the whole slot. */

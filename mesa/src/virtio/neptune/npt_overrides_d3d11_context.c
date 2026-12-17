@@ -1210,8 +1210,13 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
    const uint32_t cached_sub  = npt_d3d11_texture_get_cached_pitch_subresource(t);
    const struct npt_d3d11_texture_aux *taux = npt_d3d11_texture_get_aux_const(t);
    const bool is_staging = taux && (taux->usage == D3D11_USAGE_STAGING);
+   const bool sub_in_bounds =
+      taux && npt_d3d11_texture_subresource_in_bounds(
+         Subresource, taux->mip_levels, taux->array_size);
    const bool staging_fresh_write =
-      is_staging && MapType == D3D11_MAP_WRITE && MapFlags == 0 &&
+      is_staging && sub_in_bounds &&
+      !npt_d3d11_texture_get_is_mapped(t) &&
+      MapType == D3D11_MAP_WRITE && MapFlags == 0 &&
       ((taux->cpu_access_flags & D3D11_CPU_ACCESS_WRITE) != 0) &&
       npt_d3d11_texture_sub_is_fresh(t, Subresource);
    uint32_t mip_w = 0, mip_h = 0, mip_d = 0;
@@ -1246,7 +1251,9 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
       }
    }
 
-   const bool can_async = (cached_rp != 0) && (cached_sub == Subresource) &&
+   const bool can_async = sub_in_bounds &&
+      !npt_d3d11_texture_get_is_mapped(t) &&
+      (cached_rp != 0) && (cached_sub == Subresource) &&
       (MapType == D3D11_MAP_WRITE_DISCARD ||
        MapType == D3D11_MAP_WRITE_NO_OVERWRITE);
 
@@ -1305,7 +1312,7 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
       return NPT_E_FAIL;
    }
 
-   if (is_staging && dev && tex_dim)
+   if (is_staging && sub_in_bounds && dev && tex_dim)
       npt_device_record_staging_pitch(dev, tex_dim, (uint32_t)fmt, tex_layout,
                                       mip_w, mip_h, mip_d,
                                       row_pitch, depth_pitch);

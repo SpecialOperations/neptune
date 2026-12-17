@@ -21,6 +21,7 @@
 
 #include "npt_com.h"
 #include "npt_defer_sync.h"
+#include "npt_texture_layout.h"
 #include "npt_renderer.h"
 #include "util/list.h"
 

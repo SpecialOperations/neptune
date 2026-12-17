@@ -724,17 +724,19 @@ npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux || !d) return;
    aux->width = d->width;
-   aux->height = d->height ? d->height : 1;
-   aux->depth = d->depth ? d->depth : 1;
-   aux->mip_levels = d->mip_levels ? d->mip_levels : 1;
-   aux->array_size = d->array_size ? d->array_size : 1;
+   aux->height = npt_d3d11_texture_effective_height(d->dimension, d->height);
+   aux->depth = npt_d3d11_texture_effective_depth(d->dimension, d->depth);
+   aux->sample_count = d->sample_count ? d->sample_count : 1u;
+   aux->mip_levels = npt_d3d11_texture_calc_mip_levels(
+      d->dimension, aux->width, aux->height, aux->depth,
+      aux->sample_count, d->mip_levels);
+   aux->array_size = d->array_size ? d->array_size : 1u;
    aux->format = d->format;
    aux->bytes_per_pixel = npt_dxgi_format_bytes_per_pixel(d->format);
    aux->usage = d->usage;
    aux->bind_flags = d->bind_flags;
    aux->cpu_access_flags = d->cpu_access_flags;
    aux->misc_flags = d->misc_flags;
-   aux->sample_count = d->sample_count ? d->sample_count : 1;
    aux->sample_quality = d->sample_quality;
    aux->texture_layout = d->texture_layout;
    aux->dimension = d->dimension;
@@ -858,7 +860,7 @@ npt_d3d11_texture_is_mappable(const struct npt_d3d11_texture *t)
 static inline uint32_t
 mip_dim(uint32_t base, uint32_t mip)
 {
-   return base > (1u << mip) ? (base >> mip) : 1u;
+   return npt_d3d11_texture_mip_dim(base, mip);
 }
 
 static uint32_t
