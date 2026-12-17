@@ -593,15 +593,6 @@ npt_defer_slot_needs_instance0(bool il_known, bool has_instanced_elements,
 }
 
 static inline bool
-npt_defer_indexed_is_dense(uint32_t vmin, uint32_t vmax, uint32_t index_count)
-{
-   if (vmax < vmin || !index_count)
-      return false;
-   const uint64_t span = (uint64_t)vmax - (uint64_t)vmin + 1ull;
-   return span <= (uint64_t)index_count;
-}
-
-static inline bool
 npt_defer_draw_is_bounded(bool il_known, bool has_instanced_elements,
                           uint32_t instance_count, uint32_t start_instance)
 {

@@ -1100,8 +1100,7 @@ npt_defer_before_draw(void *self, bool indexed, UINT count, UINT start, INT base
          npt_defer_ship_bound_all(&batch, &snap, pending);
       else if (need_bounds)
          npt_defer_ship_vertices(&batch, &snap, pending, (int64_t)base + vmin,
-                                 (uint64_t)vmax - vmin + 1,
-                                 npt_defer_indexed_is_dense(vmin, vmax, count));
+                                 (uint64_t)vmax - vmin + 1, false);
    }
    npt_defer_flush_batch(&batch);
 
@@ -1209,28 +1208,38 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
    const uint32_t cached_rp   = npt_d3d11_texture_get_cached_row_pitch(t);
    const uint32_t cached_dp   = npt_d3d11_texture_get_cached_depth_pitch(t);
    const uint32_t cached_sub  = npt_d3d11_texture_get_cached_pitch_subresource(t);
-   const bool is_staging = (npt_d3d11_texture_get_usage(t) == D3D11_USAGE_STAGING);
+   const struct npt_d3d11_texture_aux *taux = npt_d3d11_texture_get_aux_const(t);
+   const bool is_staging = taux && (taux->usage == D3D11_USAGE_STAGING);
    const bool staging_fresh_write =
-      is_staging && MapType == D3D11_MAP_WRITE &&
+      is_staging && MapType == D3D11_MAP_WRITE && MapFlags == 0 &&
+      ((taux->cpu_access_flags & D3D11_CPU_ACCESS_WRITE) != 0) &&
       npt_d3d11_texture_sub_is_fresh(t, Subresource);
    uint32_t mip_w = 0, mip_h = 0, mip_d = 0;
    npt_d3d11_texture_get_mip_dimensions_full(t, Subresource, &mip_w, &mip_h, &mip_d);
    struct npt_device *dev = npt_com_self_device(self);
    const DXGI_FORMAT fmt = npt_d3d11_texture_get_format(t);
+   const uint32_t tex_dim = taux ? (uint32_t)taux->dimension : 0u;
+   const uint32_t tex_layout = taux ? (uint32_t)taux->texture_layout : 0u;
 
-   if (staging_fresh_write && dev) {
+   if (staging_fresh_write && dev && tex_dim) {
       uint32_t learned_rp = 0, learned_dp = 0;
-      if (npt_device_lookup_staging_pitch(dev, (uint32_t)fmt, mip_w, mip_h, mip_d,
+      if (npt_device_lookup_staging_pitch(dev, tex_dim, (uint32_t)fmt, tex_layout,
+                                          mip_w, mip_h, mip_d,
                                           &learned_rp, &learned_dp)) {
+         const uint32_t rows =
+            npt_dxgi_format_subresource_rows(fmt, mip_h);
          const uint32_t byte_size =
             npt_d3d11_texture_get_subresource_byte_size(t, Subresource, learned_rp);
-         if (byte_size && byte_size <= per_slot) {
+         const bool slice_tight =
+            (mip_d <= 1u) || !learned_dp ||
+            ((uint64_t)learned_dp == (uint64_t)learned_rp * rows);
+         if (slice_tight && byte_size && byte_size <= per_slot) {
             npt_d3d11_texture_rotate_slot(t);
             const uint32_t slot = npt_d3d11_texture_get_current_slot(t);
             pMappedResource->pData = npt_d3d11_texture_slot_ptr(t, slot);
             pMappedResource->RowPitch = learned_rp;
             pMappedResource->DepthPitch = learned_dp;
-            npt_d3d11_texture_set_mapped_state(t, Subresource, learned_rp,
+            npt_d3d11_texture_set_mapped_state(t, Subresource, learned_rp, learned_dp,
                                                byte_size, NPT_MAP_ACCESS_WRITE);
             return NPT_S_OK;
          }
@@ -1251,7 +1260,7 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
          pMappedResource->pData = npt_d3d11_texture_slot_ptr(t, slot);
          pMappedResource->RowPitch = cached_rp;
          pMappedResource->DepthPitch = cached_dp;
-         npt_d3d11_texture_set_mapped_state(t, Subresource, cached_rp,
+         npt_d3d11_texture_set_mapped_state(t, Subresource, cached_rp, cached_dp,
                                             byte_size,
                                             npt_d3d11_map_to_access_flags(MapType));
          return NPT_S_OK;
@@ -1296,8 +1305,9 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
       return NPT_E_FAIL;
    }
 
-   if (is_staging && dev)
-      npt_device_record_staging_pitch(dev, (uint32_t)fmt, mip_w, mip_h, mip_d,
+   if (is_staging && dev && tex_dim)
+      npt_device_record_staging_pitch(dev, tex_dim, (uint32_t)fmt, tex_layout,
+                                      mip_w, mip_h, mip_d,
                                       row_pitch, depth_pitch);
    /* RowPitch is stable per (resource, subresource); pitch drift
     * would trip the byte_size > per_slot guard above. */
@@ -1307,7 +1317,7 @@ ctx_Map_texture(void *self, struct npt_d3d11_texture *t, UINT Subresource,
    pMappedResource->RowPitch = row_pitch;
    pMappedResource->DepthPitch = depth_pitch;
    /* access_flags=0 => Unmap reuses sync-MAP map_state. */
-   npt_d3d11_texture_set_mapped_state(t, Subresource, row_pitch,
+   npt_d3d11_texture_set_mapped_state(t, Subresource, row_pitch, depth_pitch,
                                       byte_size, /*access_flags=*/0);
    return NPT_S_OK;
 }
@@ -1357,15 +1367,36 @@ ctx_Unmap_texture(void *self, struct npt_d3d11_texture *t)
 
    uint32_t seqno = 0;
    if (access_flags) {
-      npt_dispatch_resource_unmap_seqno(ring,
-         ((struct npt_com_base *)self)->base.id,
-         ((struct npt_com_base *)t)->base.id,
-         npt_d3d11_texture_get_last_map_subresource(t),
-         npt_d3d11_texture_get_slot_shmem_res_id(t, slot),
-         npt_d3d11_texture_get_last_map_byte_size(t),
-         /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, slot),
-         access_flags,
-         &seqno);
+      const uint32_t sub = npt_d3d11_texture_get_last_map_subresource(t);
+      const uint32_t rp = npt_d3d11_texture_get_last_map_row_pitch(t);
+      const uint32_t dp = npt_d3d11_texture_get_last_map_depth_pitch(t);
+      uint32_t mip_h = 0, mip_d = 0;
+      npt_d3d11_texture_get_mip_dimensions(t, sub, &mip_h, &mip_d);
+      const uint32_t rows = npt_dxgi_format_subresource_rows(
+         npt_d3d11_texture_get_format(t), mip_h);
+      if (rp && rows) {
+         const uint64_t pitch_meta = (uint64_t)rp | ((uint64_t)dp << 32);
+         const uint64_t dim_meta = (uint64_t)rows | ((uint64_t)mip_d << 32);
+         npt_dispatch_resource_unmap_range_seqno(ring,
+            ((struct npt_com_base *)self)->base.id,
+            ((struct npt_com_base *)t)->base.id,
+            sub,
+            npt_d3d11_texture_get_slot_shmem_res_id(t, slot),
+            npt_d3d11_texture_get_last_map_byte_size(t),
+            /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, slot),
+            access_flags | NPT_MAP_ACCESS_TEXTURE_PITCH,
+            pitch_meta, dim_meta, &seqno);
+      } else {
+         npt_dispatch_resource_unmap_seqno(ring,
+            ((struct npt_com_base *)self)->base.id,
+            ((struct npt_com_base *)t)->base.id,
+            sub,
+            npt_d3d11_texture_get_slot_shmem_res_id(t, slot),
+            npt_d3d11_texture_get_last_map_byte_size(t),
+            /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, slot),
+            access_flags,
+            &seqno);
+      }
       npt_d3d11_texture_mark_slot_submitted(t, slot, seqno, ring);
    } else {
       npt_dispatch_resource_unmap(ring,
@@ -1418,13 +1449,18 @@ ctx_flush_mapped_source(void *self, ID3D11Resource *src)
    const uint32_t sub = npt_d3d11_texture_get_last_map_subresource(t);
    const uint32_t bytes = npt_d3d11_texture_get_last_map_byte_size(t);
    const uint32_t flags = npt_d3d11_texture_get_last_map_access_flags(t);
-   const uint32_t pitch = npt_d3d11_texture_get_cached_row_pitch(t);
+   const uint32_t pitch = npt_d3d11_texture_get_last_map_row_pitch(t)
+      ? npt_d3d11_texture_get_last_map_row_pitch(t)
+      : npt_d3d11_texture_get_cached_row_pitch(t);
+   const uint32_t dpitch = npt_d3d11_texture_get_last_map_depth_pitch(t)
+      ? npt_d3d11_texture_get_last_map_depth_pitch(t)
+      : npt_d3d11_texture_get_cached_depth_pitch(t);
    static unsigned n;
    if (n++ < 5)
       npt_log("copy from mapped texture %p (sub %u, %u bytes, flags 0x%x): flushing the map slot first", src, sub,
               bytes, flags);
    ctx_Unmap_texture(self, t);
-   npt_d3d11_texture_set_mapped_state(t, sub, pitch, bytes, flags ? flags : NPT_MAP_ACCESS_WRITE);
+   npt_d3d11_texture_set_mapped_state(t, sub, pitch, dpitch, bytes, flags ? flags : NPT_MAP_ACCESS_WRITE);
 }
 
 static void NPT_STDMETHODCALLTYPE
@@ -1944,6 +1980,8 @@ ctx_Flush_override(void *self)
 static void NPT_STDMETHODCALLTYPE
 ctx3_Flush1_override(void *self, D3D11_CONTEXT_TYPE ContextType, HANDLE hEvent)
 {
+   if (hEvent)
+      npt_defer_on_gpu_sync();
    npt_id3d11devicecontext3_default_Flush1(self, ContextType, hEvent);
 }
 

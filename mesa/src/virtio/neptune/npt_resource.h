@@ -175,6 +175,7 @@ struct npt_d3d11_texture_desc {
    uint32_t cpu_access_flags;
    uint32_t misc_flags;
    D3D11_TEXTURE_LAYOUT texture_layout;
+   uint8_t dimension;
 };
 
 /* Must be called before any Map(); otherwise dimensions are 0 and
@@ -234,10 +235,13 @@ const struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux_const(const struct
 void npt_d3d11_texture_set_mapped_state(struct npt_d3d11_texture *t,
                                         uint32_t subresource,
                                         uint32_t row_pitch,
+                                        uint32_t depth_pitch,
                                         uint32_t byte_size,
                                         uint32_t access_flags);
 void npt_d3d11_texture_clear_mapped_state(struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_last_map_subresource(const struct npt_d3d11_texture *t);
+uint32_t npt_d3d11_texture_get_last_map_row_pitch(const struct npt_d3d11_texture *t);
+uint32_t npt_d3d11_texture_get_last_map_depth_pitch(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_last_map_byte_size(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_last_map_access_flags(const struct npt_d3d11_texture *t);
 
@@ -350,7 +354,9 @@ struct npt_d3d11_texture_aux {
    /* Per-Map state for the matching Unmap. */
    uint32_t last_map_subresource;
    uint32_t last_map_row_pitch;
+   uint32_t last_map_depth_pitch;
    uint32_t last_map_byte_size;
+   uint8_t dimension;
    struct npt_d3d_map_ring map_ring;
 };
 

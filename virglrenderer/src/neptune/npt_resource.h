@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "npt_com.h"
+#include "npt_common.h"
 
 struct npt_context;
 struct npt_cs_decoder;
@@ -88,7 +89,8 @@ void *npt_staging_pool_acquire(struct npt_context *ctx, void *device,
                                uint32_t mip_levels, uint32_t array_size,
                                DXGI_FORMAT format, uint32_t cpu_access_flags);
 bool npt_staging_pool_try_recycle(struct npt_context *ctx,
-                                  uint64_t guest_id, void *tex);
+                                  uint64_t guest_id, void *tex,
+                                  npt_object_type actual_type);
 void npt_staging_pool_flush_device(struct npt_context *ctx, void *device);
 void npt_staging_pool_gc(struct npt_context *ctx, uint64_t now_ns);
 

@@ -11,10 +11,6 @@
 
 #include "util/os_misc.h"
 #include "util/os_time.h"
-#if defined(__WINE__)
-#include <errno.h>
-#include "nptunix/npt_unixlib.h"
-#endif
 #ifndef _WIN32
 #include <errno.h>
 #include <sys/resource.h>
@@ -838,29 +834,6 @@ npt_ring_notify(struct npt_ring *ring)
          if (errno == ENOENT &&
              !(npt_ring_load_status(ring) & NPT_RING_STATUS_IDLE_BIT))
             return;
-      }
-   }
-#elif defined(__WINE__)
-   if (npt_ring_load_status(ring) & NPT_RING_STATUS_SHARED_WAKE_BIT) {
-      static atomic_int futex_wake_supported = -1;
-      if (atomic_load_explicit(&futex_wake_supported, memory_order_relaxed) != 0 &&
-          npt_unixlib_ensure_init() == 0) {
-         struct npt_unix_futex_wake_params p = {
-            .addr = (uint64_t)(uintptr_t)ring->tail,
-            .count = 1u,
-            .result = 0,
-         };
-         if (npt_wine_unix_call(npt_unix_futex_wake, &p) == 0) {
-            if (p.result > 0)
-               return;
-            if (p.result == 0) {
-               if (!(npt_ring_load_status(ring) & NPT_RING_STATUS_IDLE_BIT))
-                  return;
-            } else if (p.result == -ENOSYS) {
-               atomic_store_explicit(&futex_wake_supported, 0,
-                                     memory_order_relaxed);
-            }
-         }
       }
    }
 #endif

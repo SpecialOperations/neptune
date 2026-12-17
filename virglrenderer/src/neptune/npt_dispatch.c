@@ -422,7 +422,7 @@ npt_dispatch_unmap_resource(struct npt_context *ctx,
       return;
 
    if (cmd.context_id && (cmd.access_flags & NPT_MAP_ACCESS_NO_OVERWRITE) &&
-       !(cmd.access_flags & NPT_MAP_ACCESS_DISCARD) &&
+       !(cmd.access_flags & (NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_TEXTURE_PITCH)) &&
        !(header->cmd_flags & NPT_CMD_FLAG_REPLY) &&
        (size_t)(dec->end - dec->cur) >= sizeof(struct npt_cmd_unmap_resource)) {
       struct npt_unmap_batch_item items[NPT_UNMAP_BATCH_MAX];

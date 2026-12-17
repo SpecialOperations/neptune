@@ -279,16 +279,6 @@ npt_sync_map_add(struct npt_context *ctx)
 }
 
 static void
-npt_sync_map_release_direct_shm(struct npt_context *ctx,
-                                struct npt_sync_map_entry *e)
-{
-   if (e && e->direct_shm_res) {
-      npt_context_unpin_resource(ctx, e->direct_shm_res);
-      e->direct_shm_res = NULL;
-   }
-}
-
-static void
 npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
 {
    uint32_t idx = (uint32_t)(e - ctx->sync_maps.entries);
@@ -406,13 +396,20 @@ npt_resource_map(struct npt_context *ctx,
                   dev11, resource, pinned_shm->u.fd, shmem_offset, direct_sz);
                npt_com_release(dev11);
                if (!NPT_FAILED(dhr)) {
+                  struct npt_resource *old_shm_res = NULL;
+                  mtx_lock(&ctx->sync_maps.mutex);
                   struct npt_sync_map_entry *entry =
                      npt_sync_map_find(ctx, resource_id, subresource);
-                  if (entry)
-                     npt_sync_map_release_direct_shm(ctx, entry);
-                  else
+                  if (entry) {
+                     old_shm_res = entry->direct_shm_res;
+                     entry->direct_shm_res = NULL;
+                  } else {
                      entry = npt_sync_map_add(ctx);
+                  }
                   if (!entry) {
+                     mtx_unlock(&ctx->sync_maps.mutex);
+                     if (old_shm_res)
+                        npt_context_unpin_resource(ctx, old_shm_res);
                      npt_context_unpin_resource(ctx, pinned_shm);
                      return NPT_E_OUTOFMEMORY;
                   }
@@ -426,6 +423,9 @@ npt_resource_map(struct npt_context *ctx,
                      .direct_shm     = true,
                      .direct_shm_res = pinned_shm,
                   };
+                  mtx_unlock(&ctx->sync_maps.mutex);
+                  if (old_shm_res)
+                     npt_context_unpin_resource(ctx, old_shm_res);
                   *out_row_pitch = (uint32_t)direct_sz;
                   *out_depth_pitch = (uint32_t)direct_sz;
                   *out_mapped_size = (uint32_t)direct_sz;
@@ -481,6 +481,8 @@ npt_resource_map(struct npt_context *ctx,
       memcpy((uint8_t *)shmem_res->u.data + shmem_offset, mapped.pData,
              mapped_size);
 
+   struct npt_resource *old_shm_res = NULL;
+   mtx_lock(&ctx->sync_maps.mutex);
    struct npt_sync_map_entry *entry =
       npt_sync_map_find(ctx, resource_id, subresource);
    if (entry) {
@@ -488,10 +490,12 @@ npt_resource_map(struct npt_context *ctx,
        * this indicates guest state drift; replace the stale entry. */
       npt_log("map_resource: resource 0x%" PRIx64 " sub %u already "
               "mapped, replacing stale entry", resource_id, subresource);
-      npt_sync_map_release_direct_shm(ctx, entry);
+      old_shm_res = entry->direct_shm_res;
+      entry->direct_shm_res = NULL;
    } else {
       entry = npt_sync_map_add(ctx);
       if (!entry) {
+         mtx_unlock(&ctx->sync_maps.mutex);
          npt_log("map_resource: sync map table OOM");
          return NPT_E_OUTOFMEMORY;
       }
@@ -504,6 +508,9 @@ npt_resource_map(struct npt_context *ctx,
       .mapped_size  = mapped_size,
       .persistent   = !!(access_flags & NPT_MAP_ACCESS_PERSISTENT),
    };
+   mtx_unlock(&ctx->sync_maps.mutex);
+   if (old_shm_res)
+      npt_context_unpin_resource(ctx, old_shm_res);
 
    if (unlikely(npt_trace_texupd_budget > 0) && context_id)
       npt_trace_tex(resource, "sync map sub %u access 0x%x rowpitch %u size %u slot_off %u", subresource,
@@ -595,17 +602,57 @@ npt_resource_unmap(struct npt_context *ctx,
          uint64_t bound = byte_size;
          if ((uint64_t)shmem_offset + bound > shmem_res->size)
             bound = shmem_res->size - shmem_offset;
-         /* Obelisk: a D3D11 rename replay may name the byte range the guest needs shipped (deferred dynamic
-          * vertex/index buffers); only that range is copied, at the same offset. 0/0 means the whole slot. */
-         uint64_t from = 0;
-         if (written_range_end > written_range_begin && written_range_begin != NPT_MAP_RANGE_NULL) {
-            from = written_range_begin < bound ? written_range_begin : bound;
-            if (written_range_end < bound)
-               bound = written_range_end;
+         if (access_flags & NPT_MAP_ACCESS_TEXTURE_PITCH) {
+            const uint32_t guest_rp = (uint32_t)(written_range_begin & 0xffffffffu);
+            const uint32_t guest_dp = (uint32_t)(written_range_begin >> 32);
+            const uint32_t rows = (uint32_t)(written_range_end & 0xffffffffu);
+            const uint32_t depth = (uint32_t)(written_range_end >> 32);
+            if (guest_rp && rows &&
+                (mapped.RowPitch != guest_rp ||
+                 (depth > 1u && guest_dp && mapped.DepthPitch &&
+                  mapped.DepthPitch != guest_dp))) {
+               const uint32_t d_cnt = depth ? depth : 1u;
+               const uint32_t copy_row =
+                  guest_rp < mapped.RowPitch ? guest_rp : mapped.RowPitch;
+               const uint64_t src_dp =
+                  guest_dp ? (uint64_t)guest_dp : (uint64_t)guest_rp * rows;
+               const uint64_t dst_dp =
+                  mapped.DepthPitch ? (uint64_t)mapped.DepthPitch
+                                    : (uint64_t)mapped.RowPitch * rows;
+               uint64_t copied = 0;
+               for (uint32_t z = 0; z < d_cnt; z++) {
+                  for (uint32_t y = 0; y < rows; y++) {
+                     const uint64_t src_off =
+                        (uint64_t)z * src_dp + (uint64_t)y * guest_rp;
+                     if (src_off + copy_row > bound)
+                        break;
+                     const uint64_t dst_off =
+                        (uint64_t)z * dst_dp + (uint64_t)y * mapped.RowPitch;
+                     memcpy((uint8_t *)mapped.pData + dst_off,
+                            slot_src + src_off, copy_row);
+                     copied += copy_row;
+                  }
+               }
+               if (unlikely(npt_trace_unmap_enabled))
+                  npt_unmap_account(access_flags, copied);
+            } else {
+               memcpy(mapped.pData, slot_src, (size_t)bound);
+               if (unlikely(npt_trace_unmap_enabled))
+                  npt_unmap_account(access_flags, bound);
+            }
+         } else {
+            /* Obelisk: a D3D11 rename replay may name the byte range the guest needs shipped (deferred dynamic
+             * vertex/index buffers); only that range is copied, at the same offset. 0/0 means the whole slot. */
+            uint64_t from = 0;
+            if (written_range_end > written_range_begin && written_range_begin != NPT_MAP_RANGE_NULL) {
+               from = written_range_begin < bound ? written_range_begin : bound;
+               if (written_range_end < bound)
+                  bound = written_range_end;
+            }
+            memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
+            if (unlikely(npt_trace_unmap_enabled))
+               npt_unmap_account(access_flags, bound - from);
          }
-         memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
-         if (unlikely(npt_trace_unmap_enabled))
-            npt_unmap_account(access_flags, bound - from);
       }
 
       unmap_fn(imm_ctx, resource, subresource);
@@ -613,34 +660,44 @@ npt_resource_unmap(struct npt_context *ctx,
    }
 
    /* Paired with a prior MAP_RESOURCE. */
+   mtx_lock(&ctx->sync_maps.mutex);
    struct npt_sync_map_entry *entry =
       npt_sync_map_find(ctx, resource_id, subresource);
    if (!entry) {
+      mtx_unlock(&ctx->sync_maps.mutex);
       npt_log("unmap_resource: resource 0x%" PRIx64 " sub %u not mapped",
               resource_id, subresource);
       return NPT_E_FAIL;
    }
 
    if (entry->persistent) {
+      mtx_unlock(&ctx->sync_maps.mutex);
       npt_log("unmap_resource: resource 0x%" PRIx64 " is persistent, "
               "ignoring unmap", resource_id);
       return NPT_E_FAIL;
    }
 
    if (entry->direct_shm) {
-      npt_sync_map_release_direct_shm(ctx, entry);
+      struct npt_resource *direct_res = entry->direct_shm_res;
+      entry->direct_shm_res = NULL;
       npt_sync_map_remove(ctx, entry);
+      mtx_unlock(&ctx->sync_maps.mutex);
+      if (direct_res)
+         npt_context_unpin_resource(ctx, direct_res);
       return NPT_S_OK;
    }
 
-   if (entry->access_flags & NPT_MAP_ACCESS_WRITE) {
+   const struct npt_sync_map_entry saved = *entry;
+   mtx_unlock(&ctx->sync_maps.mutex);
+
+   if (saved.access_flags & NPT_MAP_ACCESS_WRITE) {
       /* MIN(guest byte_size, recorded mapped_size) so we don't
        * overrun the D3D region with stale/padded SHM bytes.  0 means
        * "use the full mapped_size". */
-      uint64_t bound = byte_size ? byte_size : entry->mapped_size;
-      if (bound > entry->mapped_size)
-         bound = entry->mapped_size;
-      memcpy(entry->mapped_data, slot_src, (size_t)bound);
+      uint64_t bound = byte_size ? byte_size : saved.mapped_size;
+      if (bound > saved.mapped_size)
+         bound = saved.mapped_size;
+      memcpy(saved.mapped_data, slot_src, (size_t)bound);
       if (unlikely(npt_trace_unmap_enabled))
          npt_unmap_account(0, bound);
    }
@@ -662,25 +719,27 @@ npt_resource_unmap(struct npt_context *ctx,
          return NPT_E_FAIL;
       }
       unmap12(resource, subresource, wr);
+   } else {
+      void *imm_ctx = npt_context_lookup_object_cached(
+         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+      if (!imm_ctx) {
+         npt_log("unmap_resource: NULL immediate context");
+         return NPT_E_FAIL;
+      }
 
-      npt_sync_map_remove(ctx, entry);
-      return NPT_S_OK;
+      PFN_ID3D11DeviceContext_Unmap unmap_fn =
+         NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_Unmap,
+                           npt_com_vtable(imm_ctx),
+                           NPT_VTBL_ID3D11DeviceContext_Unmap);
+      unmap_fn(imm_ctx, resource, subresource);
    }
 
-   void *imm_ctx = npt_context_lookup_object_cached(
-      ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
-   if (!imm_ctx) {
-      npt_log("unmap_resource: NULL immediate context");
-      return NPT_E_FAIL;
-   }
-
-   PFN_ID3D11DeviceContext_Unmap unmap_fn =
-      NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_Unmap,
-                        npt_com_vtable(imm_ctx),
-                        NPT_VTBL_ID3D11DeviceContext_Unmap);
-   unmap_fn(imm_ctx, resource, subresource);
-
-   npt_sync_map_remove(ctx, entry);
+   mtx_lock(&ctx->sync_maps.mutex);
+   struct npt_sync_map_entry *cur =
+      npt_sync_map_find(ctx, resource_id, subresource);
+   if (cur)
+      npt_sync_map_remove(ctx, cur);
+   mtx_unlock(&ctx->sync_maps.mutex);
    return NPT_S_OK;
 }
 
@@ -873,25 +932,57 @@ npt_staging_pool_acquire(struct npt_context *ctx, void *device,
 }
 
 bool
-npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id, void *tex)
+npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id,
+                             void *tex, npt_object_type actual_type)
 {
    if (npt_disable_staging_pool || !ctx || !ctx->staging_pool.inited || !tex)
       return false;
-   if (!ctx->multi_ring_seen) {
-      for (uint32_t i = 0; i < ctx->sync_maps.count; i++) {
-         if (ctx->sync_maps.entries[i].resource_id == guest_id)
-            return false;
+
+   bool mapped = false;
+   mtx_lock(&ctx->sync_maps.mutex);
+   for (uint32_t i = 0; i < ctx->sync_maps.count; i++) {
+      if (ctx->sync_maps.entries[i].resource_id == guest_id) {
+         mapped = true;
+         break;
       }
    }
+   mtx_unlock(&ctx->sync_maps.mutex);
+   if (mapped)
+      return false;
 
    D3D11_TEXTURE2D_DESC desc;
    memset(&desc, 0, sizeof(desc));
-   PFN_ID3D11Texture2D_GetDesc get_desc = NPT_COM_VTBL_FUNC(
-      PFN_ID3D11Texture2D_GetDesc, npt_com_vtable(tex),
-      NPT_VTBL_ID3D11Texture2D_GetDesc);
-   if (!get_desc)
+   if (actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D) {
+      PFN_ID3D11Texture2D_GetDesc get_desc = NPT_COM_VTBL_FUNC(
+         PFN_ID3D11Texture2D_GetDesc, npt_com_vtable(tex),
+         NPT_VTBL_ID3D11Texture2D_GetDesc);
+      if (!get_desc)
+         return false;
+      get_desc(tex, &desc);
+   } else if (actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1) {
+      D3D11_TEXTURE2D_DESC1 desc1;
+      memset(&desc1, 0, sizeof(desc1));
+      PFN_ID3D11Texture2D1_GetDesc1 get_desc1 = NPT_COM_VTBL_FUNC(
+         PFN_ID3D11Texture2D1_GetDesc1, npt_com_vtable(tex),
+         NPT_VTBL_ID3D11Texture2D1_GetDesc1);
+      if (!get_desc1)
+         return false;
+      get_desc1(tex, &desc1);
+      if (desc1.TextureLayout != 0)
+         return false;
+      desc.Width = desc1.Width;
+      desc.Height = desc1.Height;
+      desc.MipLevels = desc1.MipLevels;
+      desc.ArraySize = desc1.ArraySize;
+      desc.Format = desc1.Format;
+      desc.SampleDesc = desc1.SampleDesc;
+      desc.Usage = desc1.Usage;
+      desc.BindFlags = desc1.BindFlags;
+      desc.CPUAccessFlags = desc1.CPUAccessFlags;
+      desc.MiscFlags = desc1.MiscFlags;
+   } else {
       return false;
-   get_desc(tex, &desc);
+   }
 
    if (desc.Usage != D3D11_USAGE_STAGING || desc.BindFlags != 0 ||
        desc.MiscFlags != 0 || desc.SampleDesc.Count > 1u ||
@@ -922,6 +1013,15 @@ npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id, void *t
    void *dev_unk = npt_com_canonical_unk(dev11);
    npt_com_release(dev11);
 
+   void *pool_tex = tex;
+   if (actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1) {
+      void *tex2d = NULL;
+      if (NPT_FAILED(npt_com_query_interface(tex, &NPT_IID_ID3D11Texture2D, &tex2d)) || !tex2d)
+         return false;
+      npt_com_release(tex);
+      pool_tex = tex2d;
+   }
+
    void *evict[NPT_STAGING_POOL_MAX_ENTRIES];
    uint32_t evict_count = 0;
    const uint64_t now = npt_staging_now_ns();
@@ -943,7 +1043,7 @@ npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id, void *t
    }
    uint32_t idx = ctx->staging_pool.count++;
    ctx->staging_pool.entries[idx].device_unk = dev_unk;
-   ctx->staging_pool.entries[idx].tex = tex;
+   ctx->staging_pool.entries[idx].tex = pool_tex;
    ctx->staging_pool.entries[idx].width = desc.Width;
    ctx->staging_pool.entries[idx].height = desc.Height;
    ctx->staging_pool.entries[idx].mip_levels = desc.MipLevels;

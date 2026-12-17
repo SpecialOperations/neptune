@@ -115,7 +115,9 @@ struct npt_device {
     * stall on a server-side-closed X11 connection). */
    mtx_t staging_pitch_mutex;
    struct npt_staging_pitch_entry {
+      uint32_t dimension;
       uint32_t format;
+      uint32_t texture_layout;
       uint32_t mip_w;
       uint32_t mip_h;
       uint32_t mip_d;
@@ -129,13 +131,15 @@ struct npt_device {
 
 bool
 npt_device_lookup_staging_pitch(struct npt_device *dev,
-                                uint32_t format,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
                                 uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
                                 uint32_t *out_row_pitch, uint32_t *out_depth_pitch);
 
 void
 npt_device_record_staging_pitch(struct npt_device *dev,
-                                uint32_t format,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
                                 uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
                                 uint32_t row_pitch, uint32_t depth_pitch);
 

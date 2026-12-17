@@ -284,6 +284,7 @@ dev_CreateTexture1D_override(void *self,
          .cpu_access_flags = pDesc->CPUAccessFlags,
          .misc_flags = pDesc->MiscFlags,
          .texture_layout = (D3D11_TEXTURE_LAYOUT)0,
+         .dimension = 1u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture1D, raw,
                             pInitialData, &d, (void **)ppTexture1D);
@@ -329,6 +330,7 @@ dev_CreateTexture2D_override(void *self,
          .cpu_access_flags = pDesc->CPUAccessFlags,
          .misc_flags = pDesc->MiscFlags,
          .texture_layout = (D3D11_TEXTURE_LAYOUT)0,
+         .dimension = 2u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture2D, raw,
                             pInitialData, &d, (void **)ppTexture2D);
@@ -374,6 +376,7 @@ dev_CreateTexture3D_override(void *self,
          .cpu_access_flags = pDesc->CPUAccessFlags,
          .misc_flags = pDesc->MiscFlags,
          .texture_layout = (D3D11_TEXTURE_LAYOUT)0,
+         .dimension = 3u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture3D, raw,
                             pInitialData, &d, (void **)ppTexture3D);
@@ -419,6 +422,7 @@ dev3_CreateTexture2D1_override(void *self,
          .cpu_access_flags = pDesc1->CPUAccessFlags,
          .misc_flags = pDesc1->MiscFlags,
          .texture_layout = pDesc1->TextureLayout,
+         .dimension = 2u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture2D1, raw,
                             pInitialData, &d, (void **)ppTexture2D);
@@ -463,6 +467,7 @@ dev3_CreateTexture3D1_override(void *self,
          .cpu_access_flags = pDesc1->CPUAccessFlags,
          .misc_flags = pDesc1->MiscFlags,
          .texture_layout = pDesc1->TextureLayout,
+         .dimension = 3u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture3D1, raw,
                             pInitialData, &d, (void **)ppTexture3D);

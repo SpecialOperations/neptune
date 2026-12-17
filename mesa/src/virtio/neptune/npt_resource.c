@@ -737,6 +737,7 @@ npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,
    aux->sample_count = d->sample_count ? d->sample_count : 1;
    aux->sample_quality = d->sample_quality;
    aux->texture_layout = d->texture_layout;
+   aux->dimension = d->dimension;
    aux->map_ring.max_slots = (d->usage == D3D11_USAGE_STAGING)
       ? NPT_D3D_MAP_SLOT_MAX_STAGING : NPT_D3D_MAP_SLOT_MAX;
 }
@@ -1066,6 +1067,7 @@ bool npt_d3d11_texture_get_is_mapped(const struct npt_d3d11_texture *t)
 
 void npt_d3d11_texture_set_mapped_state(struct npt_d3d11_texture *t,
                                         uint32_t subresource, uint32_t row_pitch,
+                                        uint32_t depth_pitch,
                                         uint32_t byte_size, uint32_t access_flags)
 {
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
@@ -1074,6 +1076,7 @@ void npt_d3d11_texture_set_mapped_state(struct npt_d3d11_texture *t,
    aux->map_ring.last_map_access_flags = access_flags;
    aux->last_map_subresource = subresource;
    aux->last_map_row_pitch = row_pitch;
+   aux->last_map_depth_pitch = depth_pitch;
    aux->last_map_byte_size = byte_size;
 }
 
@@ -1083,11 +1086,17 @@ void npt_d3d11_texture_clear_mapped_state(struct npt_d3d11_texture *t)
    if (!aux) return;
    aux->map_ring.is_mapped = false;
    aux->map_ring.last_map_access_flags = 0;
+   aux->last_map_row_pitch = 0;
+   aux->last_map_depth_pitch = 0;
    aux->last_map_byte_size = 0;
 }
 
 uint32_t npt_d3d11_texture_get_last_map_subresource(const struct npt_d3d11_texture *t)
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_subresource : 0; }
+uint32_t npt_d3d11_texture_get_last_map_row_pitch(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_row_pitch : 0; }
+uint32_t npt_d3d11_texture_get_last_map_depth_pitch(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_depth_pitch : 0; }
 uint32_t npt_d3d11_texture_get_last_map_byte_size(const struct npt_d3d11_texture *t)
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_byte_size : 0; }
 uint32_t npt_d3d11_texture_get_last_map_access_flags(const struct npt_d3d11_texture *t)

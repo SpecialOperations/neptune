@@ -155,7 +155,7 @@ npt_fast_res_lookup_raw(struct npt_context *ctx,
    struct npt_fast_res_slot *chunk =
       atomic_load_explicit(&ctx->fast_res_chunks[c], memory_order_acquire);
    if (!chunk)
-      return ctx->fast_res_has_overflow ? -1 : 0;
+      return atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_acquire) ? -1 : 0;
 
    struct npt_fast_res_slot *slot = &chunk[s];
    for (unsigned attempt = 0; attempt < 2u; attempt++) {
@@ -169,7 +169,7 @@ npt_fast_res_lookup_raw(struct npt_context *ctx,
       atomic_thread_fence(memory_order_acquire);
       if (likely(atomic_load_explicit(&slot->seq, memory_order_relaxed) == s0)) {
          if (!res)
-            return ctx->fast_res_has_overflow ? -1 : 0;
+            return atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_acquire) ? -1 : 0;
          *out_res = res;
          *out_gen = gen;
          return 1;
@@ -194,7 +194,7 @@ npt_context_get_resource_locked(struct npt_context *ctx, uint32_t res_id)
             return res;
       }
    }
-   if (!ctx->fast_res_has_overflow)
+   if (!atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_acquire))
       return NULL;
    const struct hash_entry *entry =
       _mesa_hash_table_search(ctx->resource_table, &res_id);
@@ -375,7 +375,7 @@ npt_fast_obj_lookup_raw(struct npt_context *ctx,
    struct npt_fast_obj_slot *chunk =
       atomic_load_explicit(&ctx->fast_obj_chunks[c], memory_order_acquire);
    if (!chunk)
-      return ctx->fast_obj_has_overflow ? -1 : 0;
+      return atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_acquire) ? -1 : 0;
 
    struct npt_fast_obj_slot *slot = &chunk[s];
    for (unsigned attempt = 0; attempt < 2u; attempt++) {
@@ -387,7 +387,7 @@ npt_fast_obj_lookup_raw(struct npt_context *ctx,
       atomic_thread_fence(memory_order_acquire);
       if (likely(atomic_load_explicit(&slot->seq, memory_order_relaxed) == s0)) {
          if (!ptr)
-            return ctx->fast_obj_has_overflow ? -1 : 0;
+            return atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_acquire) ? -1 : 0;
          *out_ptr = ptr;
          *out_type = (npt_object_type)ty;
          return 1;
@@ -443,7 +443,7 @@ npt_context_register_object(struct npt_context *ctx,
             return;
          }
 
-         if (!ctx->fast_obj_has_overflow ||
+         if (!atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_relaxed) ||
              !_mesa_hash_table_search(ctx->object_table, &id)) {
             npt_fast_obj_write_slot(slot, obj, type);
             mtx_unlock(&ctx->object_mutex);
@@ -451,10 +451,10 @@ npt_context_register_object(struct npt_context *ctx,
             return;
          }
       } else {
-         ctx->fast_obj_has_overflow = true;
+         atomic_store_explicit(&ctx->fast_obj_has_overflow, true, memory_order_release);
       }
    } else {
-      ctx->fast_obj_has_overflow = true;
+      atomic_store_explicit(&ctx->fast_obj_has_overflow, true, memory_order_release);
    }
 
    struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
@@ -514,7 +514,7 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
          }
       }
    }
-   if (ctx->fast_obj_has_overflow) {
+   if (atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_relaxed)) {
       struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
       if (entry) {
          free(entry->data);
@@ -574,7 +574,7 @@ npt_context_lookup_slow_locked(struct npt_context *ctx,
          }
       }
    }
-   if (ctx->fast_obj_has_overflow) {
+   if (atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_acquire)) {
       const struct hash_entry *entry =
          _mesa_hash_table_search(ctx->object_table, &id);
       if (entry) {
@@ -845,32 +845,17 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
    if (!obj)
       return;
 
-   if (unlikely(atomic_load_explicit(&ctx->unprotected_d3d11_count_atomic,
-                                     memory_order_relaxed) != 0u)) {
-      mtx_lock(&ctx->ring_mutex);
-      for (uint32_t i = 0; i < ctx->unprotected_d3d11_count; i++) {
-         if (ctx->unprotected_d3d11_devices[i].guest_id == guest_id) {
-            ctx->unprotected_d3d11_devices[i] =
-               ctx->unprotected_d3d11_devices[--ctx->unprotected_d3d11_count];
-            atomic_store_explicit(&ctx->unprotected_d3d11_count_atomic,
-                                  ctx->unprotected_d3d11_count,
-                                  memory_order_relaxed);
-            break;
-         }
-      }
-      mtx_unlock(&ctx->ring_mutex);
-   }
-
    npt_feedback_forget_orphan_signals(ctx, obj);
    if (unlikely(atomic_load_explicit(&ctx->shared_handles_count,
                                      memory_order_relaxed) != 0u) &&
-       (npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11RESOURCE) ||
-        npt_context_type_is(actual_type, NPT_OBJECT_TYPE_IDXGIRESOURCE)))
+       (npt_object_type_has_ancestor(actual_type, NPT_OBJECT_TYPE_ID3D11RESOURCE) ||
+        npt_object_type_has_ancestor(actual_type, NPT_OBJECT_TYPE_IDXGIRESOURCE)))
       npt_shared_handles_on_release_object(ctx, obj);
-   if (unlikely(npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11DEVICE)))
+   if (unlikely(npt_object_type_has_ancestor(actual_type, NPT_OBJECT_TYPE_ID3D11DEVICE)))
       npt_staging_pool_flush_device(ctx, obj);
-   if (npt_context_type_is(actual_type, NPT_OBJECT_TYPE_ID3D11TEXTURE2D) &&
-       npt_staging_pool_try_recycle(ctx, guest_id, obj)) {
+   if ((actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D ||
+        actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1) &&
+       npt_staging_pool_try_recycle(ctx, guest_id, obj, actual_type)) {
       npt_heap12_on_release_object(ctx, guest_id);
       return;
    }
@@ -1026,6 +1011,7 @@ npt_context_create(uint32_t ctx_id,
    if (!ctx->resource_table)
       goto err_resource_table;
 
+   mtx_init(&ctx->sync_maps.mutex, mtx_plain);
    npt_staging_pool_init(ctx);
 
    if (mtx_init(&ctx->pending_blob_mutex, mtx_plain) != thrd_success)
@@ -1102,6 +1088,8 @@ err_heap_import_mutex:
 err_pending_blob_table:
    mtx_destroy(&ctx->pending_blob_mutex);
 err_pending_blob_mutex:
+   npt_staging_pool_fini(ctx);
+   mtx_destroy(&ctx->sync_maps.mutex);
    _mesa_hash_table_destroy(ctx->resource_table, NULL);
 err_resource_table:
    mtx_destroy(&ctx->resource_mutex);
@@ -1209,6 +1197,7 @@ npt_context_destroy(struct npt_context *ctx)
       npt_log("context destroyed with %u sync map(s) still active",
               ctx->sync_maps.count);
    free(ctx->sync_maps.entries);
+   mtx_destroy(&ctx->sync_maps.mutex);
 
    npt_shared_handles_fini(ctx);
 
@@ -1224,7 +1213,6 @@ npt_context_destroy(struct npt_context *ctx)
    cnd_destroy(&ctx->wait_ring.cond);
    mtx_destroy(&ctx->wait_ring.mutex);
 
-   free(ctx->unprotected_d3d11_devices);
    mtx_destroy(&ctx->ring_mutex);
 
    free(ctx->debug_name);
@@ -1368,51 +1356,12 @@ npt_context_ring_monitor_thread(void *arg)
    return ret;
 }
 
-bool
-npt_context_track_unprotected_d3d11_device(struct npt_context *ctx,
-                                           uint64_t guest_id,
-                                           void *device)
-{
-   if (!ctx || !guest_id || !device)
-      return false;
-   mtx_lock(&ctx->ring_mutex);
-   if (ctx->multi_ring_seen || ctx->ring_count > 1u) {
-      mtx_unlock(&ctx->ring_mutex);
-      return false;
-   }
-   if (ctx->unprotected_d3d11_count == ctx->unprotected_d3d11_cap) {
-      uint32_t new_cap = ctx->unprotected_d3d11_cap
-         ? ctx->unprotected_d3d11_cap * 2u : 4u;
-      void *arr = realloc(ctx->unprotected_d3d11_devices,
-                          new_cap * sizeof(*ctx->unprotected_d3d11_devices));
-      if (!arr) {
-         mtx_unlock(&ctx->ring_mutex);
-         return false;
-      }
-      ctx->unprotected_d3d11_devices = arr;
-      ctx->unprotected_d3d11_cap = new_cap;
-   }
-   ctx->unprotected_d3d11_devices[ctx->unprotected_d3d11_count].guest_id = guest_id;
-   ctx->unprotected_d3d11_devices[ctx->unprotected_d3d11_count].device = device;
-   ctx->unprotected_d3d11_count++;
-   atomic_store_explicit(&ctx->unprotected_d3d11_count_atomic,
-                         ctx->unprotected_d3d11_count, memory_order_relaxed);
-   mtx_unlock(&ctx->ring_mutex);
-   return true;
-}
-
 void
 npt_context_on_ring_added_locked(struct npt_context *ctx)
 {
    ctx->ring_count++;
-   if (ctx->ring_count <= 1u)
-      return;
-   ctx->multi_ring_seen = true;
-   for (uint32_t i = 0; i < ctx->unprotected_d3d11_count; i++)
-      npt_protect_d3d11_device(ctx->unprotected_d3d11_devices[i].device);
-   ctx->unprotected_d3d11_count = 0;
-   atomic_store_explicit(&ctx->unprotected_d3d11_count_atomic, 0u,
-                         memory_order_relaxed);
+   if (ctx->ring_count > 1u)
+      atomic_store_explicit(&ctx->multi_ring_seen, true, memory_order_release);
 }
 
 bool
@@ -1665,9 +1614,9 @@ npt_context_insert_resource_locked(struct npt_context *ctx,
          npt_fast_res_write_slot(&chunk[s], res, res_gen);
          return true;
       }
-      ctx->fast_res_has_overflow = true;
+      atomic_store_explicit(&ctx->fast_res_has_overflow, true, memory_order_release);
    } else {
-      ctx->fast_res_has_overflow = true;
+      atomic_store_explicit(&ctx->fast_res_has_overflow, true, memory_order_release);
    }
    _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
    return true;
@@ -1893,7 +1842,7 @@ npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
             npt_fast_res_write_slot(slot, NULL, 0u);
       }
    }
-   if (!res && ctx->fast_res_has_overflow) {
+   if (!res && atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_relaxed)) {
       struct hash_entry *entry =
          _mesa_hash_table_search(ctx->resource_table, &res_id);
       if (entry) {

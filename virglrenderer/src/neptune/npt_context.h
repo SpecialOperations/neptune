@@ -117,14 +117,7 @@ struct npt_context {
    mtx_t ring_mutex;
    struct list_head rings;
    uint32_t ring_count;
-   bool multi_ring_seen;
-   struct {
-      uint64_t guest_id;
-      void *device;
-   } *unprotected_d3d11_devices;
-   uint32_t unprotected_d3d11_count;
-   uint32_t unprotected_d3d11_cap;
-   _Atomic uint32_t unprotected_d3d11_count_atomic;
+   _Atomic bool multi_ring_seen;
 
    /* Watchdog-reporter thread, lazily started by CREATE_RING.  OR-sets
     * NPT_RING_STATUS_ALIVE_BIT on every monitored ring at a period
@@ -155,14 +148,14 @@ struct npt_context {
    mtx_t resource_mutex;
    struct hash_table *resource_table;
    _Atomic(struct npt_fast_res_slot *) fast_res_chunks[NPT_FAST_RES_MAX_CHUNKS];
-   bool fast_res_has_overflow;
+   _Atomic bool fast_res_has_overflow;
    struct npt_resource_slab *res_slabs;
    struct npt_resource *res_freelist;
    uint32_t res_next_gen;
 
-   /* Active sync maps, keyed (resource_id, subresource); see
-    * npt_sync_map_entry.  Touched only from the ring thread. */
+   /* Active sync maps, keyed (resource_id, subresource); protected by mutex. */
    struct {
+      mtx_t mutex;
       struct npt_sync_map_entry *entries;
       uint32_t count;
       uint32_t cap;
@@ -199,7 +192,7 @@ struct npt_context {
    mtx_t object_mutex;
    struct hash_table *object_table;
    _Atomic(struct npt_fast_obj_slot *) fast_obj_chunks[NPT_FAST_OBJ_MAX_CHUNKS];
-   bool fast_obj_has_overflow;
+   _Atomic bool fast_obj_has_overflow;
    /* Obelisk: guest ids whose host object is NULL (a Get* that returned nothing bound, an empty array slot).
     * The guest wraps every output id it stashed; a later Set* with such an id must bind NULL, not miss. */
    struct hash_table *null_ids;
@@ -217,7 +210,7 @@ struct npt_context {
    struct hash_table *pending_blob_table;  /* blob_id -> npt_pending_blob */
 
    /* Same-process cross-device D3D11 shared texture token table (macOS). */
-   struct npt_shared_handle_table *shared_handles;
+   _Atomic(struct npt_shared_handle_table *) shared_handles;
    _Atomic uint32_t shared_handles_count;
 
    /* Shmem-imported D3D12 heaps: heap guest id -> backing SHM
@@ -387,11 +380,6 @@ npt_context_on_ring_fatal(struct npt_context *ctx);
 bool
 npt_context_ring_monitor_init(struct npt_context *ctx,
                               uint32_t report_period_us);
-
-bool
-npt_context_track_unprotected_d3d11_device(struct npt_context *ctx,
-                                           uint64_t guest_id,
-                                           void *device);
 
 void
 npt_context_on_ring_added_locked(struct npt_context *ctx);

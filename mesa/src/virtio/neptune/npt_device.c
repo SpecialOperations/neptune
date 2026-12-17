@@ -396,17 +396,19 @@ npt_device_destroy_drain_wrapper(uint64_t host_id, void *wrapper,
 
 bool
 npt_device_lookup_staging_pitch(struct npt_device *dev,
-                                uint32_t format,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
                                 uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
                                 uint32_t *out_row_pitch, uint32_t *out_depth_pitch)
 {
-   if (!dev || !mip_w || !mip_h || !mip_d)
+   if (!dev || !dimension || !mip_w || !mip_h || !mip_d)
       return false;
    bool hit = false;
    mtx_lock(&dev->staging_pitch_mutex);
    for (uint32_t i = 0; i < 128u; i++) {
       const struct npt_staging_pitch_entry *e = &dev->staging_pitches[i];
-      if (e->row_pitch && e->format == format && e->mip_w == mip_w &&
+      if (e->row_pitch && e->dimension == dimension && e->format == format &&
+          e->texture_layout == texture_layout && e->mip_w == mip_w &&
           e->mip_h == mip_h && e->mip_d == mip_d) {
          *out_row_pitch = e->row_pitch;
          *out_depth_pitch = e->depth_pitch;
@@ -420,16 +422,18 @@ npt_device_lookup_staging_pitch(struct npt_device *dev,
 
 void
 npt_device_record_staging_pitch(struct npt_device *dev,
-                                uint32_t format,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
                                 uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
                                 uint32_t row_pitch, uint32_t depth_pitch)
 {
-   if (!dev || !row_pitch || !mip_w || !mip_h || !mip_d)
+   if (!dev || !dimension || !row_pitch || !mip_w || !mip_h || !mip_d)
       return;
    mtx_lock(&dev->staging_pitch_mutex);
    for (uint32_t i = 0; i < 128u; i++) {
       struct npt_staging_pitch_entry *e = &dev->staging_pitches[i];
-      if (e->row_pitch && e->format == format && e->mip_w == mip_w &&
+      if (e->row_pitch && e->dimension == dimension && e->format == format &&
+          e->texture_layout == texture_layout && e->mip_w == mip_w &&
           e->mip_h == mip_h && e->mip_d == mip_d) {
          e->row_pitch = row_pitch;
          e->depth_pitch = depth_pitch;
@@ -439,7 +443,9 @@ npt_device_record_staging_pitch(struct npt_device *dev,
    }
    const uint32_t idx = dev->staging_pitch_next++ & 127u;
    dev->staging_pitches[idx] = (struct npt_staging_pitch_entry){
+      .dimension = dimension,
       .format = format,
+      .texture_layout = texture_layout,
       .mip_w = mip_w,
       .mip_h = mip_h,
       .mip_d = mip_d,

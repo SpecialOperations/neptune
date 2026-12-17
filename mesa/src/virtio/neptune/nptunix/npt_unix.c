@@ -20,10 +20,6 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <linux/futex.h>
-#include <sys/syscall.h>
-#endif
 
 #include "../npt_display.h"
 #include "npt_unix_internal.h"
@@ -216,30 +212,6 @@ static NTSTATUS npt_do_alloc_obj_id(void *args)
    return STATUS_SUCCESS;
 }
 
-static NTSTATUS npt_do_alloc_obj_ids(void *args)
-{
-   struct npt_unix_alloc_obj_ids_params *p = args;
-   uint64_t n = p->count ? p->count : 1;
-   pthread_mutex_lock(&g_obj_id_lock);
-   p->base_id = g_obj_id_next;
-   g_obj_id_next += n;
-   pthread_mutex_unlock(&g_obj_id_lock);
-   return STATUS_SUCCESS;
-}
-
-static NTSTATUS npt_do_futex_wake(void *args)
-{
-   struct npt_unix_futex_wake_params *p = args;
-#ifdef __linux__
-   long r = syscall(SYS_futex, (void *)(uintptr_t)p->addr,
-                    FUTEX_WAKE, (int)p->count, NULL, NULL, 0);
-   p->result = (r < 0) ? -errno : (int32_t)r;
-#else
-   p->result = -ENOSYS;
-#endif
-   return STATUS_SUCCESS;
-}
-
 extern NTSTATUS npt_do_wsi_init(void *);
 extern NTSTATUS npt_do_wsi_present(void *);
 extern NTSTATUS npt_do_wsi_present2(void *);
@@ -284,6 +256,4 @@ DECLSPEC_EXPORT const unixlib_entry_t __wine_unix_call_funcs[] = {
    npt_do_singleton_release,
    npt_do_alloc_obj_id,
    npt_do_wsi_present2,
-   npt_do_futex_wake,
-   npt_do_alloc_obj_ids,
 };

@@ -114,9 +114,11 @@ struct npt_shared_handle_table {
 static struct npt_shared_handle_table *
 npt_shared_handles_ensure(struct npt_context *ctx)
 {
-   if (ctx->shared_handles)
-      return ctx->shared_handles;
-   struct npt_shared_handle_table *t = calloc(1, sizeof(*t));
+   struct npt_shared_handle_table *t =
+      atomic_load_explicit(&ctx->shared_handles, memory_order_acquire);
+   if (likely(t))
+      return t;
+   t = calloc(1, sizeof(*t));
    if (!t)
       return NULL;
    if (mtx_init(&t->mutex, mtx_plain) != thrd_success) {
@@ -124,7 +126,14 @@ npt_shared_handles_ensure(struct npt_context *ctx)
       return NULL;
    }
    t->next_seq = 1;
-   ctx->shared_handles = t;
+   struct npt_shared_handle_table *expected = NULL;
+   if (!atomic_compare_exchange_strong_explicit(&ctx->shared_handles, &expected,
+                                                 t, memory_order_release,
+                                                 memory_order_acquire)) {
+      mtx_destroy(&t->mutex);
+      free(t);
+      return expected;
+   }
    return t;
 }
 
@@ -185,7 +194,8 @@ npt_shared_handles_sweep_locked(struct npt_context *ctx,
 void
 npt_shared_handles_fini(struct npt_context *ctx)
 {
-   struct npt_shared_handle_table *t = ctx->shared_handles;
+   struct npt_shared_handle_table *t =
+      atomic_exchange_explicit(&ctx->shared_handles, NULL, memory_order_acq_rel);
    if (!t)
       return;
    for (uint32_t i = 0; i < t->count; i++)
@@ -193,7 +203,6 @@ npt_shared_handles_fini(struct npt_context *ctx)
    free(t->entries);
    mtx_destroy(&t->mutex);
    free(t);
-   ctx->shared_handles = NULL;
    atomic_store_explicit(&ctx->shared_handles_count, 0u,
                          memory_order_relaxed);
 }
@@ -587,7 +596,8 @@ static bool
 npt_shared_handles_lookup_retained(struct npt_context *ctx, uint64_t token,
                                    struct npt_local_shared_entry *out)
 {
-   struct npt_shared_handle_table *t = ctx->shared_handles;
+   struct npt_shared_handle_table *t =
+      atomic_load_explicit(&ctx->shared_handles, memory_order_acquire);
    if (!t || !token)
       return false;
 
@@ -632,9 +642,13 @@ npt_shared_handles_lookup_retained(struct npt_context *ctx, uint64_t token,
 void
 npt_shared_handles_on_release_object(struct npt_context *ctx, void *host_obj)
 {
-   if (!ctx || !host_obj || !ctx->shared_handles)
+   if (!ctx || !host_obj)
       return;
    if (atomic_load_explicit(&ctx->shared_handles_count, memory_order_relaxed) == 0u)
+      return;
+   struct npt_shared_handle_table *t =
+      atomic_load_explicit(&ctx->shared_handles, memory_order_acquire);
+   if (!t)
       return;
 
    /* Only retire shared entries when this release drops the last host ref. */
@@ -644,7 +658,6 @@ npt_shared_handles_on_release_object(struct npt_context *ctx, void *host_obj)
       return;
 
    void *owner_unk = npt_shared_canonical_unk(host_obj);
-   struct npt_shared_handle_table *t = ctx->shared_handles;
    const uint64_t now = npt_shared_now_ns();
    mtx_lock(&t->mutex);
    npt_shared_handles_sweep_locked(ctx, t, now);
@@ -671,11 +684,14 @@ npt_shared_handles_on_release_object(struct npt_context *ctx, void *host_obj)
 void
 npt_shared_handles_gc(struct npt_context *ctx, uint64_t now_ns)
 {
-   if (!ctx || !ctx->shared_handles)
+   if (!ctx)
       return;
    if (atomic_load_explicit(&ctx->shared_handles_count, memory_order_relaxed) == 0u)
       return;
-   struct npt_shared_handle_table *t = ctx->shared_handles;
+   struct npt_shared_handle_table *t =
+      atomic_load_explicit(&ctx->shared_handles, memory_order_acquire);
+   if (!t)
+      return;
    mtx_lock(&t->mutex);
    npt_shared_handles_sweep_locked(ctx, t, now_ns);
    mtx_unlock(&t->mutex);

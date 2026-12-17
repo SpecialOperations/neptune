@@ -354,8 +354,6 @@ test_span_coalescing(void)
                                           &discard, &skipped));
       assert(skipped == true);
    }
-   assert(npt_defer_indexed_is_dense(10, 45, 72));
-   assert(!npt_defer_indexed_is_dense(0, 1000, 36));
 }
 
 struct mock_defer_buf {
