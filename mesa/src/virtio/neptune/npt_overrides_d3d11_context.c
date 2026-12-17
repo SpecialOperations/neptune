@@ -12,6 +12,7 @@
 #include "npt_overrides_d3d11_feedback.h"
 #include "npt_device.h"
 #include "npt_dispatch.h"
+#include "npt_env.h"
 #include "npt_overrides.h"
 #include "npt_profile.h"
 #include "npt_resource.h"
@@ -50,19 +51,25 @@ static const GUID *const context_tiers[] = {
 
 /* Obelisk test trace (NPT_TRACE_STAGING=<max lines>): every context call that touches a STAGING or mapped texture,
  * to follow the Scaleform glyph cache (staging R8 textures). Off by default. */
+static inline bool
+npt_trace_staging_enabled(void)
+{
+   return unlikely(atomic_load_explicit(&npt_env.trace_staging_budget,
+                                        memory_order_relaxed) > 0);
+}
+
 static int
 npt_trace_staging_take(void)
 {
-   static int budget = -1;
-   if (budget < 0) {
-      char buf[16];
-      DWORD n = GetEnvironmentVariableA("NPT_TRACE_STAGING", buf, sizeof(buf));
-      budget = (n > 0 && n < sizeof(buf)) ? atoi(buf) : 0;
+   int cur = atomic_load_explicit(&npt_env.trace_staging_budget,
+                                  memory_order_relaxed);
+   while (cur > 0) {
+      if (atomic_compare_exchange_weak_explicit(
+             &npt_env.trace_staging_budget, &cur, cur - 1,
+             memory_order_relaxed, memory_order_relaxed))
+         return 1;
    }
-   if (budget <= 0)
-      return 0;
-   budget--;
-   return 1;
+   return 0;
 }
 
 static bool
@@ -739,7 +746,7 @@ npt_defer_ship(struct npt_defer_batch *batch, struct npt_d3d11_buffer *b,
       }
    }
 
-   if (new_ship && npt_defer_stats.ships % 20000 == 0)
+   if (NPT_DEBUG(PROFILE) && new_ship && npt_defer_stats.ships % 20000 == 0)
       npt_log("deferred VB/IB sync: %llu ships, %.1f MiB shipped, %llu whole-buffer, %llu skipped",
               (unsigned long long)npt_defer_stats.ships, npt_defer_stats.bytes / 1048576.0,
               (unsigned long long)npt_defer_stats.full, (unsigned long long)npt_defer_stats.skipped);
@@ -1425,17 +1432,8 @@ ctx_CopySubresourceRegion_override(void *self, ID3D11Resource *pDstResource, UIN
                                    UINT DstY, UINT DstZ, ID3D11Resource *pSrcResource, UINT SrcSubresource,
                                    const D3D11_BOX *pSrcBox)
 {
-   { /* Obelisk diag */
-      static unsigned nd;
-      struct npt_d3d11_texture *td = npt_d3d11_texture_cast(pDstResource), *ts = npt_d3d11_texture_cast(pSrcResource);
-      if ((td || ts) && nd++ < 120)
-         npt_log("diag: CSR dst %p(tex %d mapped %d) sub %u at %u,%u src %p(tex %d mapped %d) sub %u box %s %u,%u-%u,%u",
-                 pDstResource, !!td, td ? npt_d3d11_texture_get_is_mapped(td) : 0, DstSubresource, DstX, DstY,
-                 pSrcResource, !!ts, ts ? npt_d3d11_texture_get_is_mapped(ts) : 0, SrcSubresource,
-                 pSrcBox ? "yes" : "no", pSrcBox ? pSrcBox->left : 0, pSrcBox ? pSrcBox->top : 0,
-                 pSrcBox ? pSrcBox->right : 0, pSrcBox ? pSrcBox->bottom : 0);
-   }
-   if ((npt_trace_staging_interesting(pSrcResource) || npt_trace_staging_interesting(pDstResource)) &&
+   if (npt_trace_staging_enabled() &&
+       (npt_trace_staging_interesting(pSrcResource) || npt_trace_staging_interesting(pDstResource)) &&
        npt_trace_staging_take()) {
       char a[64], b[64];
       npt_log("stg: ctx %p CSR dst %s sub %u at %u,%u <- src %s sub %u box %s %u,%u-%u,%u", self,
@@ -1469,15 +1467,8 @@ ctx_CopySubresourceRegion1_override(void *self, ID3D11Resource *pDstResource, UI
 static void NPT_STDMETHODCALLTYPE
 ctx_CopyResource_override(void *self, ID3D11Resource *pDstResource, ID3D11Resource *pSrcResource)
 {
-   { /* Obelisk diag */
-      static unsigned nd;
-      struct npt_d3d11_texture *td = npt_d3d11_texture_cast(pDstResource), *ts = npt_d3d11_texture_cast(pSrcResource);
-      if ((td || ts) && nd++ < 120)
-         npt_log("diag: CR dst %p(tex %d mapped %d) src %p(tex %d mapped %d)", pDstResource, !!td,
-                 td ? npt_d3d11_texture_get_is_mapped(td) : 0, pSrcResource, !!ts,
-                 ts ? npt_d3d11_texture_get_is_mapped(ts) : 0);
-   }
-   if ((npt_trace_staging_interesting(pSrcResource) || npt_trace_staging_interesting(pDstResource)) &&
+   if (npt_trace_staging_enabled() &&
+       (npt_trace_staging_interesting(pSrcResource) || npt_trace_staging_interesting(pDstResource)) &&
        npt_trace_staging_take()) {
       char a[64], b[64];
       npt_log("stg: ctx %p CR dst %s <- src %s", self, npt_trace_res(pDstResource, a, sizeof a),
@@ -1668,17 +1659,13 @@ ctx_Map_override(void *self, ID3D11Resource *pResource, UINT Subresource,
 
    struct npt_d3d11_texture *t = npt_d3d11_texture_cast(pResource);
    if (t) {
-      const int was_mapped = npt_d3d11_texture_get_is_mapped(t);
+      const bool trace = npt_trace_staging_enabled();
+      const int was_mapped = trace ? npt_d3d11_texture_get_is_mapped(t) : 0;
       HRESULT hr = ctx_Map_texture(self, t, Subresource, MapType, MapFlags, pMappedResource);
-      if (npt_trace_staging_interesting(pResource) && npt_trace_staging_take())
+      if (trace && npt_trace_staging_interesting(pResource) && npt_trace_staging_take())
          npt_log("stg: ctx %p Map tex %p(u%u) sub %u type %u flags 0x%x was_mapped %d -> 0x%x data %p pitch %u", self,
                  pResource, npt_d3d11_texture_get_usage(t), Subresource, (unsigned)MapType, MapFlags, was_mapped,
                  (unsigned)hr, pMappedResource->pData, pMappedResource->RowPitch);
-      static int n; /* Obelisk diag */
-      if (n < 60 || !(n % 500))
-         npt_log("diag: Map res %p sub %u type %u flags 0x%x -> 0x%x data %p pitch %u", pResource, Subresource,
-                 (unsigned)MapType, MapFlags, (unsigned)hr, pMappedResource->pData, pMappedResource->RowPitch);
-      n++;
       return hr;
    }
 
@@ -1698,16 +1685,9 @@ ctx_Unmap_override(void *self, ID3D11Resource *pResource, UINT Subresource)
    }
 
    struct npt_d3d11_texture *t = npt_d3d11_texture_cast(pResource);
-   if (t && npt_trace_staging_take())
+   if (t && npt_trace_staging_enabled() && npt_trace_staging_take())
       npt_log("stg: ctx %p Unmap tex %p(u%u m%d) sub %u", self, pResource, npt_d3d11_texture_get_usage(t),
               npt_d3d11_texture_get_is_mapped(t), Subresource);
-   { /* Obelisk diag: texture unmaps */
-      static int n;
-      if (n < 60 || !(n % 500))
-         npt_log("diag: Unmap res %p tex %p sub %u mapped %d flags 0x%x", pResource, t, Subresource,
-                 t ? npt_d3d11_texture_get_is_mapped(t) : -1, t ? npt_d3d11_texture_get_last_map_access_flags(t) : 0);
-      n++;
-   }
    if (t && npt_d3d11_texture_get_is_mapped(t))
       ctx_Unmap_texture(self, t);
 }
@@ -1728,7 +1708,7 @@ ctx_UpdateSubresource_override(void *self, ID3D11Resource *pDstResource,
 {
    if (!pDstResource || !pSrcData)
       return;
-   {
+   if (npt_trace_staging_enabled()) {
       struct npt_d3d11_texture *tt = npt_d3d11_texture_cast(pDstResource);
       const struct npt_d3d11_texture_aux *ax = tt ? npt_d3d11_texture_get_aux_const(tt) : NULL;
       if (ax && (pDstBox || ax->bytes_per_pixel == 1) && npt_trace_staging_take()) {

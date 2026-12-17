@@ -190,8 +190,18 @@ NTSTATUS npt_do_wsi_init(void *args)
          w->images[i].pixmap = 0;
          continue;
       }
-      fprintf(stderr, "neptune unixlib wsi: pixmap 0x%x for image %u (%ux%u)\n",
-              w->images[i].pixmap, i, p->width, p->height);
+      {
+         static int wsd_log = -1;
+         if (wsd_log < 0) {
+            const char *wl = getenv("NPT_WSD_LOG");
+            const char *nd = getenv("NPT_DEBUG");
+            wsd_log = ((wl && wl[0] && wl[0] != '0') ||
+                       (nd && strstr(nd, "present_timing"))) ? 1 : 0;
+         }
+         if (wsd_log)
+            fprintf(stderr, "neptune unixlib wsi: pixmap 0x%x for image %u (%ux%u)\n",
+                    w->images[i].pixmap, i, p->width, p->height);
+      }
 
 #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
       if (w->dri3_has_explicit_sync) {

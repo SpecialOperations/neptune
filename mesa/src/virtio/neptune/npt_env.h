@@ -12,6 +12,7 @@
 #ifndef NPT_ENV_H
 #define NPT_ENV_H
 
+#include <stdatomic.h>
 #include <stdint.h>
 
 #include "npt_common.h"
@@ -90,6 +91,7 @@ struct npt_env {
    /* Cap on the frames a guest swapchain lets run ahead of the host GPU,
     * below what the app asks with SetMaximumFrameLatency.  0 = off. */
    uint32_t max_frame_latency;     /* NPT_MAX_FRAME_LATENCY */
+   _Atomic int trace_staging_budget; /* NPT_TRACE_STAGING */
 };
 
 extern struct npt_env npt_env;

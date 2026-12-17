@@ -637,11 +637,13 @@ npt_event_pop_arm_or_park_fence(struct npt_context *ctx, uint32_t ring_idx,
       f->ring_idx = ring_idx;
       f->fence_id = fence_id;
       list_addtail(&f->head, &ctx->event_pending_fences);
-      static int parked_logged;
-      if (parked_logged < 8) {
-         parked_logged++;
-         npt_log("event: fence (ring=%u id=%" PRIu64 ") outran its ARM; "
-                 "parked until the ARM decodes", ring_idx, fence_id);
+      if (NPT_DEBUG(FENCE_TRACE)) {
+         static int parked_logged;
+         if (parked_logged < 8) {
+            parked_logged++;
+            npt_log("event: fence (ring=%u id=%" PRIu64 ") outran its ARM; "
+                    "parked until the ARM decodes", ring_idx, fence_id);
+         }
       }
       mtx_unlock(&ctx->event_mutex);
       return NPT_EVENT_FENCE_PARKED;

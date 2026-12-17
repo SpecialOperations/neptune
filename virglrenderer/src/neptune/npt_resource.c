@@ -27,24 +27,25 @@
  * find which path the game's partial texture updates take. Off by default. */
 #include <stdio.h>
 #include <stdarg.h>
-static int npt_texupd_budget = -1;
 /* Obelisk test stats (NPT_TRACE_UNMAP=1): bytes copied by UNMAP per 5 s, split by map kind. */
 #include <time.h>
-static struct { int on; uint64_t t0, n[3], bytes[3], maxb[3]; } npt_unmap_stats = { -1 };
+static struct { uint64_t t0, n[3], bytes[3], maxb[3]; } npt_unmap_stats;
 
 static void
 npt_unmap_account(uint32_t access_flags, uint64_t bytes)
 {
-   if (npt_unmap_stats.on < 0)
-      npt_unmap_stats.on = getenv("NPT_TRACE_UNMAP") != NULL;
-   if (!npt_unmap_stats.on)
-      return;
    const int k = !access_flags ? 0 : (access_flags & NPT_MAP_ACCESS_DISCARD) ? 1 : 2;
    npt_unmap_stats.n[k]++;
    npt_unmap_stats.bytes[k] += bytes;
    if (bytes > npt_unmap_stats.maxb[k])
       npt_unmap_stats.maxb[k] = bytes;
+#ifdef __APPLE__
    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+   struct timespec ts;
+   const uint64_t now = clock_gettime(CLOCK_MONOTONIC, &ts) == 0
+      ? (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec : 0;
+#endif
    if (!npt_unmap_stats.t0)
       npt_unmap_stats.t0 = now;
    if (now - npt_unmap_stats.t0 >= 5000000000ull) {
@@ -60,15 +61,10 @@ npt_unmap_account(uint32_t access_flags, uint64_t bytes)
    }
 }
 
-
 static void
 npt_trace_tex(void *resource, const char *fmt, ...)
 {
-   if (npt_texupd_budget < 0) {
-      const char *e = getenv("NPT_TRACE_TEXUPD");
-      npt_texupd_budget = e ? atoi(e) : 0;
-   }
-   if (!npt_texupd_budget || !resource)
+   if (npt_trace_texupd_budget <= 0 || !resource)
       return;
    PFN_ID3D11Resource_GetType get_type =
       NPT_COM_VTBL_FUNC(PFN_ID3D11Resource_GetType, npt_com_vtable(resource), NPT_VTBL_ID3D11Resource_GetType);
@@ -86,7 +82,7 @@ npt_trace_tex(void *resource, const char *fmt, ...)
    va_start(ap, fmt);
    vsnprintf(msg, sizeof(msg), fmt, ap);
    va_end(ap);
-   npt_texupd_budget--;
+   npt_trace_texupd_budget--;
    fprintf(stderr, "texupd: tex %p %ux%u fmt %u mips %u arr %u usage %u bind 0x%x cpu 0x%x: %s\n", resource,
            d.Width, d.Height, (unsigned)d.Format, d.MipLevels, d.ArraySize, (unsigned)d.Usage, d.BindFlags,
            d.CPUAccessFlags, msg);
@@ -198,8 +194,9 @@ npt_resource_update(struct npt_context *ctx,
       NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
                         npt_com_vtable(imm_ctx),
                         NPT_VTBL_ID3D11DeviceContext_UpdateSubresource);
-   npt_trace_tex(resource, "update sub %u box %s %u,%u-%u,%u pitch %u bytes %u", subresource, has_box ? "yes" : "no",
-                 box_left, box_top, box_right, box_bottom, row_pitch, byte_size);
+   if (unlikely(npt_trace_texupd_budget > 0))
+      npt_trace_tex(resource, "update sub %u box %s %u,%u-%u,%u pitch %u bytes %u", subresource, has_box ? "yes" : "no",
+                    box_left, box_top, box_right, box_bottom, row_pitch, byte_size);
    update(imm_ctx, resource, subresource, box_arg, payload,
           row_pitch, depth_pitch);
 
@@ -508,7 +505,7 @@ npt_resource_map(struct npt_context *ctx,
       .persistent   = !!(access_flags & NPT_MAP_ACCESS_PERSISTENT),
    };
 
-   if (context_id)
+   if (unlikely(npt_trace_texupd_budget > 0) && context_id)
       npt_trace_tex(resource, "sync map sub %u access 0x%x rowpitch %u size %u slot_off %u", subresource,
                     access_flags, mapped.RowPitch, mapped_size, shmem_offset);
    *out_row_pitch = mapped.RowPitch;
@@ -554,7 +551,7 @@ npt_resource_unmap(struct npt_context *ctx,
    }
    const uint8_t *slot_src =
       (const uint8_t *)shmem_res->u.data + shmem_offset;
-   if (context_id)
+   if (unlikely(npt_trace_texupd_budget > 0) && context_id)
       npt_trace_tex(resource, "unmap sub %u access 0x%x bytes %llu slot_off %u", subresource, access_flags,
                     (unsigned long long)byte_size, shmem_offset);
 
@@ -607,7 +604,8 @@ npt_resource_unmap(struct npt_context *ctx,
                bound = written_range_end;
          }
          memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
-         npt_unmap_account(access_flags, bound - from);
+         if (unlikely(npt_trace_unmap_enabled))
+            npt_unmap_account(access_flags, bound - from);
       }
 
       unmap_fn(imm_ctx, resource, subresource);
@@ -643,7 +641,8 @@ npt_resource_unmap(struct npt_context *ctx,
       if (bound > entry->mapped_size)
          bound = entry->mapped_size;
       memcpy(entry->mapped_data, slot_src, (size_t)bound);
-      npt_unmap_account(0, bound);
+      if (unlikely(npt_trace_unmap_enabled))
+         npt_unmap_account(0, bound);
    }
 
    if (!context_id) {
@@ -741,7 +740,8 @@ npt_resource_unmap_batch(struct npt_context *ctx,
                bound = it->written_range_end;
          }
          memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
-         npt_unmap_account(access_flags, bound - from);
+         if (unlikely(npt_trace_unmap_enabled))
+            npt_unmap_account(access_flags, bound - from);
       }
    }
 
