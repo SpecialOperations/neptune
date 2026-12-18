@@ -326,9 +326,9 @@ struct npt_cmd_unmap_resource {
    uint32_t shmem_offset;
 };
 
-/* Inline write for small dynamic WRITE_DISCARD buffers (<= 16 KiB):
+/* Inline write for small dynamic WRITE_DISCARD buffers (<= 48 KiB):
  * embeds payload directly in the ring stream instead of map_pool shmem. */
-#define NPT_INLINE_WRITE_MAX_BYTES 16384u
+#define NPT_INLINE_WRITE_MAX_BYTES 49152u
 
 struct npt_cmd_inline_write_resource {
    struct npt_command_header header;

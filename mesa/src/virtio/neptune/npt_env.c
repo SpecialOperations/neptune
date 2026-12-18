@@ -70,6 +70,8 @@ npt_env_init_impl(void)
    atomic_store_explicit(&npt_env.trace_staging_budget,
       (int)parse_clamped_u32("NPT_TRACE_STAGING", 0u, 0u, 1000000u),
       memory_order_relaxed);
+   const char *vr_mirror = os_get_option("NPT_VR_HEADLESS_MIRROR");
+   npt_env.vr_headless_mirror = (vr_mirror && strcmp(vr_mirror, "1") == 0);
 }
 
 static _Atomic int g_npt_env_init_state;

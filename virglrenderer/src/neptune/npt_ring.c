@@ -63,12 +63,30 @@ npt_ring_timebase_init(void)
 
 static once_flag npt_zerocopy_once = ONCE_FLAG_INIT;
 static bool npt_ring_trusted_zerocopy;
+static once_flag npt_spin_budget_once = ONCE_FLAG_INIT;
+static uint64_t npt_ring_max_spin_ns = 72000ull;
 
 static void
 npt_zerocopy_init(void)
 {
    const char *e = getenv("NPT_TRUSTED_GUEST_ZEROCOPY");
    npt_ring_trusted_zerocopy = (e && e[0] == '1');
+}
+
+static void
+npt_spin_budget_init(void)
+{
+   const char *e = getenv("NPT_RING_MAX_SPIN_NS");
+   if (e && e[0] >= '0' && e[0] <= '9') {
+      char *end = NULL;
+      errno = 0;
+      unsigned long long v = strtoull(e, &end, 10);
+      if (errno == 0 && end != e && *end == '\0') {
+         if (v > 1000000ull)
+            v = 1000000ull;
+         npt_ring_max_spin_ns = (uint64_t)v;
+      }
+   }
 }
 
 #include "npt_context.h"
@@ -533,10 +551,11 @@ npt_ring_thread(void *arg)
 #endif
 
    call_once(&npt_zerocopy_once, npt_zerocopy_init);
+   call_once(&npt_spin_budget_once, npt_spin_budget_init);
 
-   /* Cap adaptive empty-ring spin to <= 48 us (within 32-64 us target). */
+   /* Cap adaptive empty-ring spin to <= 72 us (overridable via NPT_RING_MAX_SPIN_NS). */
    const uint64_t max_spin_ns =
-      ring->idle_timeout < 48000ull ? ring->idle_timeout : 48000ull;
+      ring->idle_timeout < npt_ring_max_spin_ns ? ring->idle_timeout : npt_ring_max_spin_ns;
    const uint64_t spin_budget_ticks = npt_ring_spin_ns_to_ticks(max_spin_ns);
    const uint64_t safety_sleep_ns = 10ull * 1000ull * 1000ull;
    uint64_t spin_start_ticks = 0;
@@ -579,22 +598,24 @@ npt_ring_thread(void *arg)
          continue;
       }
 
-      /* Buffer empty.  Catch a driver bug where the guest waits on a
-       * seqno this ring can't reach (lockless fast guard on ctx). */
-      uint32_t wait_ring_seqno = 0;
-      if (npt_context_get_wait_ring_seqno(ctx, ring->id,
-                                          &wait_ring_seqno)) {
-         const uint32_t ring_tail = npt_ring_load_tail(ring);
-         if (unlikely(!npt_seqno_ge(ring_tail, wait_ring_seqno))) {
-            npt_log("%s: ring seqno(%u) unable to reach wait seqno(%u)",
-                    __func__, ring_tail, wait_ring_seqno);
-            ret = -EINVAL;
-            break;
+      if (in_idle || (spin_iter & 31u) == 0u) {
+         /* Buffer empty.  Catch a driver bug where the guest waits on a
+          * seqno this ring can't reach (lockless fast guard on ctx). */
+         uint32_t wait_ring_seqno = 0;
+         if (npt_context_get_wait_ring_seqno(ctx, ring->id,
+                                             &wait_ring_seqno)) {
+            const uint32_t ring_tail = npt_ring_load_tail(ring);
+            if (unlikely(!npt_seqno_ge(ring_tail, wait_ring_seqno))) {
+               npt_log("%s: ring seqno(%u) unable to reach wait seqno(%u)",
+                       __func__, ring_tail, wait_ring_seqno);
+               ret = -EINVAL;
+               break;
+            }
          }
-      }
 
-      /* Drain pending feedback while idle (no-op unless pending_count > 0). */
-      npt_feedback_poll_interval(ctx, NPT_FEEDBACK_POLL_IDLE_INTERVAL_NS);
+         /* Drain pending feedback while idle (no-op unless pending_count > 0). */
+         npt_feedback_poll_interval(ctx, NPT_FEEDBACK_POLL_IDLE_INTERVAL_NS);
+      }
 
       if (!in_idle && spin_budget_ticks > 0) {
          if ((spin_iter & 31u) == 0u) {

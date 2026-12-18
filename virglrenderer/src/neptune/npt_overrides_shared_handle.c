@@ -30,8 +30,10 @@
  *     device's immediate context on ReleaseSync so unified-memory
  *     writes are submitted before the peer device samples them.
  *
- * Unregistered tokens, cross-process handles, named handles, and
- * D3D11 fences still fail with E_INVALIDARG.
+ * Unregistered tokens, cross-process handles, and named handles
+ * still fail with E_INVALIDARG.  D3D11 fence exports are supported
+ * only over the VR DMTX socket and fail with E_INVALIDARG when it is
+ * absent.
  */
 
 #include "npt_overrides.h"
@@ -226,9 +228,10 @@ struct npt_vr_dmtx_msg {
 #define NPT_VR_DMTX_MAGIC      0x4452564Eu
 #define NPT_VR_DMTX_VERSION    1u
 #define NPT_VR_DMTX_VERSION_V2 2u
-#define NPT_VR_DMTX_FLAG_IOSURFACE    (1u << 0)
-#define NPT_VR_DMTX_FLAG_SHARED_EVENT (1u << 1)
-#define NPT_VR_MACH_MSG_ID            0x4E565232u /* 'NVR2' */
+#define NPT_VR_DMTX_FLAG_IOSURFACE             (1u << 0)
+#define NPT_VR_DMTX_FLAG_SHARED_EVENT          (1u << 1)
+#define NPT_VR_DMTX_FLAG_SHARED_TEXTURE_HANDLE (1u << 2)
+#define NPT_VR_MACH_MSG_ID                     0x4E565232u /* 'NVR2' */
 
 struct npt_vr_dmtx_msg_v2 {
    uint32_t magic;        /* 'NVRD' = 0x4452564Eu */
@@ -237,7 +240,7 @@ struct npt_vr_dmtx_msg_v2 {
    uint32_t width;
    uint32_t height;
    uint32_t dxgi_format;
-   uint32_t flags;        /* bit0=IOSURFACE, bit1=SHARED_EVENT */
+   uint32_t flags;        /* bit0=IOSURFACE, bit1=SHARED_EVENT, bit2=SHARED_TEXTURE_HANDLE */
    uint32_t iosurface_id;
    uint32_t reserved;
    uint64_t mach_token;
@@ -300,11 +303,58 @@ npt_vr_needs_linear_export(void)
    return need;
 }
 
+static uint64_t
+npt_vr_next_mach_token(void)
+{
+   uint32_t seq = (uint32_t)atomic_fetch_add_explicit(&g_npt_vr_mach_seq, 1u,
+                                                       memory_order_relaxed);
+   if (seq == 0)
+      seq = (uint32_t)atomic_fetch_add_explicit(&g_npt_vr_mach_seq, 1u,
+                                                memory_order_relaxed);
+   return ((uint64_t)(uint32_t)getpid() << 32) | (uint64_t)seq;
+}
+
+static int
+npt_vr_connect_dmtx_sock(void)
+{
+   struct sockaddr_un addr;
+   memset(&addr, 0, sizeof(addr));
+   addr.sun_family = AF_UNIX;
+   int path_len = snprintf(addr.sun_path, sizeof(addr.sun_path),
+                           "/tmp/obelisk-vr-dmtx-%u.sock", (unsigned)getuid());
+   if (path_len <= 0 || (size_t)path_len >= sizeof(addr.sun_path)) {
+      npt_log("shared: VR DMTX export failed: socket path truncated");
+      return -1;
+   }
+
+   int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+   if (sock < 0) {
+      npt_log("shared: VR DMTX export failed: socket errno=%d (%s)",
+              errno, strerror(errno));
+      return -1;
+   }
+
+   int one = 1;
+   setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+   struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+   setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+   if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+      if (errno != ENOENT)
+         npt_log("shared: VR DMTX export failed: connect(%s) errno=%d (%s)",
+                 addr.sun_path, errno, strerror(errno));
+      close(sock);
+      return -1;
+   }
+   return sock;
+}
+
 static bool
 npt_vr_send_mach_ports(mach_port_t iosurf_port, mach_port_t event_port,
                        uint64_t mach_token, uint32_t flags)
 {
-   if (iosurf_port == MACH_PORT_NULL) {
+   if (iosurf_port == MACH_PORT_NULL &&
+       (!(flags & NPT_VR_DMTX_FLAG_SHARED_EVENT) || event_port == MACH_PORT_NULL)) {
       npt_log("shared: VR DMTX export failed: null iosurface mach port");
       return false;
    }
@@ -335,7 +385,7 @@ npt_vr_send_mach_ports(mach_port_t iosurf_port, mach_port_t event_port,
    msg.ports[0].type = MACH_MSG_PORT_DESCRIPTOR;
 
    /* Keep descriptor count == 2 with a valid port disposition even when
-    * event_port == MACH_PORT_NULL so offsets match NeptuneShare exactly. */
+    * a port is MACH_PORT_NULL so offsets match NeptuneShare exactly. */
    msg.ports[1].name = event_port;
    msg.ports[1].disposition = MACH_MSG_TYPE_COPY_SEND;
    msg.ports[1].type = MACH_MSG_PORT_DESCRIPTOR;
@@ -352,6 +402,61 @@ npt_vr_send_mach_ports(mach_port_t iosurf_port, mach_port_t event_port,
    return mr == KERN_SUCCESS;
 }
 
+static int32_t
+npt_vr_export_fence(int sock, uint64_t token, void *fence_self,
+                    uint64_t initial_val, struct npt_d3d_library *lib)
+{
+   mach_port_t event_port =
+      (mach_port_t)lib->pfn_fence_create_shared_event_mach_port(fence_self);
+   if (event_port == MACH_PORT_NULL) {
+      npt_log("shared: VR fence export failed: null shared_event mach port");
+      close(sock);
+      return NPT_E_FAIL;
+   }
+
+   const uint64_t mach_token = npt_vr_next_mach_token();
+   const uint32_t vr_flags = NPT_VR_DMTX_FLAG_SHARED_EVENT;
+   const bool mach_sent =
+      npt_vr_send_mach_ports(MACH_PORT_NULL, event_port, mach_token, vr_flags);
+   mach_port_deallocate(mach_task_self(), event_port);
+   if (!mach_sent) {
+      close(sock);
+      return NPT_E_FAIL;
+   }
+
+   struct npt_vr_dmtx_msg_v2 payload_v2;
+   memset(&payload_v2, 0, sizeof(payload_v2));
+   payload_v2.magic = NPT_VR_DMTX_MAGIC;
+   payload_v2.version = NPT_VR_DMTX_VERSION_V2;
+   payload_v2.token = token;
+   payload_v2.flags = vr_flags;
+   payload_v2.mach_token = mach_token;
+   payload_v2.initial_val = initial_val;
+
+   struct iovec iov = {
+      .iov_base = &payload_v2,
+      .iov_len = sizeof(payload_v2),
+   };
+   struct msghdr msg;
+   memset(&msg, 0, sizeof(msg));
+   msg.msg_iov = &iov;
+   msg.msg_iovlen = 1;
+
+   ssize_t sent = sendmsg(sock, &msg, 0);
+   const int send_err = errno;
+   close(sock);
+   if (sent != (ssize_t)iov.iov_len) {
+      npt_log("shared: VR fence export failed: sendmsg token=0x%" PRIx64
+              " sent=%zd/%zu errno=%d (%s)",
+              token, sent, iov.iov_len, send_err, strerror(send_err));
+      return NPT_E_FAIL;
+   }
+
+   npt_log("shared: exported VR fence v2 token=0x%" PRIx64 " initial_val=%" PRIu64,
+           token, initial_val);
+   return 0; /* S_OK */
+}
+
 static void
 npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
                    void *dxgi_resource_self)
@@ -361,40 +466,15 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
 
    /* Connect to the VR runtime listener BEFORE creating or sending Mach ports
     * so inactive VR sessions never orphan Mach send rights in transit. */
-   struct sockaddr_un addr;
-   memset(&addr, 0, sizeof(addr));
-   addr.sun_family = AF_UNIX;
-   int path_len = snprintf(addr.sun_path, sizeof(addr.sun_path),
-                           "/tmp/obelisk-vr-dmtx-%u.sock", (unsigned)getuid());
-   if (path_len <= 0 || (size_t)path_len >= sizeof(addr.sun_path)) {
-      npt_log("shared: VR DMTX export failed: socket path truncated");
+   int sock = npt_vr_connect_dmtx_sock();
+   if (sock < 0)
       return;
-   }
-
-   int sock = socket(AF_UNIX, SOCK_STREAM, 0);
-   if (sock < 0) {
-      npt_log("shared: VR DMTX export failed: socket errno=%d (%s)",
-              errno, strerror(errno));
-      return;
-   }
-
-   int one = 1;
-   setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-   struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
-   setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-   if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-      if (errno != ENOENT)
-         npt_log("shared: VR DMTX export failed: connect(%s) errno=%d (%s)",
-                 addr.sun_path, errno, strerror(errno));
-      close(sock);
-      return;
-   }
 
    struct npt_d3d_library *lib = npt_renderer_get_library();
    mach_port_t iosurf_port = MACH_PORT_NULL;
    mach_port_t event_port = MACH_PORT_NULL;
    uint32_t iosurf_id = 0;
+   uint32_t pod_flags = 0;
    bool iosurf_owned = false;
 
    if (pod->version == 3u) {
@@ -403,6 +483,7 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
       iosurf_id = v3->iosurface_id;
       iosurf_port = (mach_port_t)v3->iosurface_mach_port;
       event_port = (mach_port_t)v3->shared_event_mach_port;
+      pod_flags = v3->flags;
    }
 
    if ((!iosurf_id || iosurf_port == MACH_PORT_NULL) &&
@@ -428,14 +509,17 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
    uint64_t mach_token = 0;
    uint32_t vr_flags = 0;
    bool mach_sent = false;
-   if (iosurf_port != MACH_PORT_NULL) {
-      uint32_t seq = (uint32_t)atomic_fetch_add_explicit(&g_npt_vr_mach_seq, 1u,
-                                                          memory_order_relaxed);
-      if (seq == 0)
-         seq = (uint32_t)atomic_fetch_add_explicit(&g_npt_vr_mach_seq, 1u,
-                                                   memory_order_relaxed);
-      mach_token = ((uint64_t)(uint32_t)getpid() << 32) | (uint64_t)seq;
-      vr_flags = NPT_VR_DMTX_FLAG_IOSURFACE;
+   if (iosurf_port != MACH_PORT_NULL || event_port != MACH_PORT_NULL) {
+      mach_token = npt_vr_next_mach_token();
+      if (iosurf_port != MACH_PORT_NULL) {
+         if (!iosurf_owned &&
+             (pod_flags & NPT_VR_DMTX_FLAG_SHARED_TEXTURE_HANDLE)) {
+            vr_flags = NPT_VR_DMTX_FLAG_SHARED_TEXTURE_HANDLE |
+                       (pod_flags & NPT_VR_DMTX_FLAG_IOSURFACE);
+         } else {
+            vr_flags = NPT_VR_DMTX_FLAG_IOSURFACE;
+         }
+      }
       if (event_port != MACH_PORT_NULL)
          vr_flags |= NPT_VR_DMTX_FLAG_SHARED_EVENT;
       mach_sent = npt_vr_send_mach_ports(iosurf_port, event_port, mach_token,
@@ -517,7 +601,9 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
       npt_log("shared: exported VR DMTX v%u token=0x%" PRIx64 " (%ux%u fmt=%u stride=%" PRIu64 "%s)",
               mach_sent ? 2u : 1u, token, pod->width, pod->height,
               pod->dxgi_format, pod->stride,
-              mach_sent ? " mach-iosurface" : "");
+              (vr_flags & NPT_VR_DMTX_FLAG_SHARED_TEXTURE_HANDLE)
+                 ? " mach-shared-tex"
+                 : (mach_sent ? " mach-iosurface" : ""));
    } else {
       npt_log("shared: VR DMTX export failed: sendmsg token=0x%" PRIx64
               " sent=%zd/%zu errno=%d (%s)",
@@ -1053,10 +1139,55 @@ reject_ID3D11Fence_CreateSharedHandle(
    struct npt_command_ID3D11Fence_CreateSharedHandle *args,
    UNUSED PFN_ID3D11Fence_CreateSharedHandle original)
 {
+#ifdef __APPLE__
+   if (args->pHandle)
+      *args->pHandle = (HANDLE)0;
+   if (!args->pHandle || args->lpName) {
+      args->ret = NPT_E_INVALIDARG;
+      return args->ret;
+   }
+
+   struct npt_d3d_library *lib = npt_renderer_get_library();
+   if (!lib || !lib->pfn_fence_create_shared_event_mach_port) {
+      args->ret = NPT_E_INVALIDARG;
+      return args->ret;
+   }
+
+   /* Connect before minting a token or querying fence state so absent
+    * VR sessions fail cleanly with E_INVALIDARG. */
+   int sock = npt_vr_connect_dmtx_sock();
+   if (sock < 0) {
+      args->ret = NPT_E_INVALIDARG;
+      return args->ret;
+   }
+
+   uint32_t seq = __atomic_fetch_add(&g_npt_shared_seq, 1u, __ATOMIC_RELAXED);
+   uint64_t pid_bits = ((uint64_t)((uint32_t)getpid() & 0x3FFu)) << 18;
+   uint64_t seq_bits = ((uint64_t)(seq & 0xFFFFu)) << 2;
+   uint64_t token = 0x10000000ull | pid_bits | seq_bits;
+
+   PFN_ID3D11Fence_GetCompletedValue get_val = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11Fence_GetCompletedValue,
+      npt_com_vtable(args->_self),
+      NPT_VTBL_ID3D11Fence_GetCompletedValue);
+   const uint64_t initial_val = get_val ? get_val(args->_self) : 0ull;
+
+   const int32_t export_hr =
+      npt_vr_export_fence(sock, token, args->_self, initial_val, lib);
+   if (export_hr != 0) {
+      args->ret = export_hr;
+      return args->ret;
+   }
+
+   *args->pHandle = (HANDLE)(uintptr_t)token;
+   args->ret = 0; /* S_OK */
+   return args->ret;
+#else
    if (args->pHandle)
       *args->pHandle = (HANDLE)0;
    args->ret = NPT_E_INVALIDARG;
    return args->ret;
+#endif
 }
 
 /* -------------------------------------------------------------------- */

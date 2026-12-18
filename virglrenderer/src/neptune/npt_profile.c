@@ -19,33 +19,11 @@
 
 struct npt_profile npt_profile;
 
-#if defined(__APPLE__)
-#include <mach/mach_time.h>
-
-static once_flag npt_profile_timebase_once = ONCE_FLAG_INIT;
-static mach_timebase_info_data_t npt_profile_timebase;
-
-static void
-npt_profile_timebase_init(void)
-{
-   mach_timebase_info(&npt_profile_timebase);
-   if (!npt_profile_timebase.denom) {
-      npt_profile_timebase.numer = 1;
-      npt_profile_timebase.denom = 1;
-   }
-}
-#endif
-
 uint64_t
 npt_profile_now_ns(void)
 {
 #if defined(__APPLE__)
-   call_once(&npt_profile_timebase_once, npt_profile_timebase_init);
-   const uint64_t ticks = mach_absolute_time();
-   if (likely(npt_profile_timebase.numer == npt_profile_timebase.denom))
-      return ticks;
-   return (uint64_t)(((__uint128_t)ticks * npt_profile_timebase.numer) /
-                     npt_profile_timebase.denom);
+   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC, &ts);

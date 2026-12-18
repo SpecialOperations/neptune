@@ -184,7 +184,9 @@ struct npt_d3d11_context_aux {
    struct npt_device *dev;
    uint64_t d3d11_dev_id;
    struct list_head ctx_list_head;
-   int8_t immediate_state; /* -1 unknown, 0 deferred, 1 immediate */
+   _Atomic int8_t immediate_state; /* -1 unknown, 0 deferred, 1 immediate */
+   _Atomic uint64_t flush_seq;
+   _Atomic uint64_t last_flush_ns;
    atomic_flag ia_lock;
    bool ia_bindings_unknown;
    bool il_known;
@@ -283,7 +285,7 @@ static void
 npt_ctx_aux_destroy(void *aux_raw)
 {
    struct npt_d3d11_context_aux *aux = aux_raw;
-   if (aux && aux->immediate_state == 1)
+   if (aux && atomic_load_explicit(&aux->immediate_state, memory_order_relaxed) == 1)
       atomic_fetch_sub_explicit(&npt_imm_ctx_count, 1u, memory_order_release);
    if (aux) {
       struct npt_d3d11_context_aux *expected = aux;
@@ -318,7 +320,9 @@ npt_ctx_aux_init(struct npt_com_base *com, struct npt_device *dev, uint64_t host
    if (aux) {
       aux->dev = dev;
       aux->d3d11_dev_id = npt_d3d11_device_get_id(com->base.parent);
-      aux->immediate_state = -1;
+      atomic_init(&aux->immediate_state, -1);
+      atomic_init(&aux->flush_seq, 0);
+      atomic_init(&aux->last_flush_ns, 0);
       atomic_flag_clear_explicit(&aux->ia_lock, memory_order_relaxed);
       aux->has_instanced_elements = true;
       aux->instanced_slots = ~0u;
@@ -703,19 +707,24 @@ npt_defer_ctx_is_immediate(void *self, struct npt_d3d11_context_aux *c)
 {
    if (!c)
       return false;
-   if (c->immediate_state < 0) {
+   int8_t st = atomic_load_explicit(&c->immediate_state, memory_order_acquire);
+   if (unlikely(st < 0)) {
       const bool imm =
          npt_id3d11devicecontext_default_GetType(self) == D3D11_DEVICE_CONTEXT_IMMEDIATE;
-      c->immediate_state = imm ? 1 : 0;
-      if (imm) {
-         atomic_fetch_add_explicit(&npt_imm_ctx_count, 1u, memory_order_release);
-         npt_ctx_state_take();
-         npt_defer_ia_note_writer(&npt_defer_ia_tracker, c->dev, c->d3d11_dev_id,
-                                  c, &c->ia_bindings_unknown);
-         npt_ctx_state_give();
+      npt_ctx_state_take();
+      st = atomic_load_explicit(&c->immediate_state, memory_order_relaxed);
+      if (st < 0) {
+         st = imm ? 1 : 0;
+         if (imm) {
+            atomic_fetch_add_explicit(&npt_imm_ctx_count, 1u, memory_order_release);
+            npt_defer_ia_note_writer(&npt_defer_ia_tracker, c->dev, c->d3d11_dev_id,
+                                     c, &c->ia_bindings_unknown);
+         }
+         atomic_store_explicit(&c->immediate_state, st, memory_order_release);
       }
+      npt_ctx_state_give();
    }
-   return c->immediate_state == 1;
+   return st == 1;
 }
 
 static inline struct npt_d3d11_context_aux *
@@ -1197,6 +1206,7 @@ npt_defer_invalidate_dst_buffer(void *self, ID3D11Resource *dst)
    if (aux) {
       aux->defer = 0;
       aux->index_size = 0;
+      aux->inline_last_write = false;
       aux->host_dirty_from_gpu = true;
       aux->readback_flush_pending = false;
       npt_defer_tracker_on_map(&aux->defer_sync, true);
@@ -1294,7 +1304,11 @@ npt_defer_index_range(struct npt_defer_batch *batch,
    if (hi > ib_bytes)
       return false;
 
-   if (aux->defer != 1) {
+   if (aux->inline_mapped)
+      return false;
+   const bool use_inline = aux->inline_last_write && aux->inline_buf;
+
+   if (!use_inline && aux->defer != 1) {
       if (!need_bounds)
          return true;
       if (!aux->ib_blocks_valid || (lo % isz) != 0)
@@ -1323,7 +1337,8 @@ npt_defer_index_range(struct npt_defer_batch *batch,
       return true;
    }
 
-   npt_defer_ship(batch, snap->ib, lo, hi, true);
+   if (!use_inline)
+      npt_defer_ship(batch, snap->ib, lo, hi, true);
    /* An index-only update still needs the upload, but no vertex bounds. */
    if (!need_bounds)
       return true;
@@ -1336,7 +1351,8 @@ npt_defer_index_range(struct npt_defer_batch *batch,
       *vmax = aux->index_max;
       return true;
    }
-   const uint8_t *p = npt_d3d11_buffer_slot_ptr(snap->ib, npt_d3d11_buffer_get_current_slot(snap->ib));
+   const uint8_t *p = use_inline ? aux->inline_buf :
+      npt_d3d11_buffer_slot_ptr(snap->ib, npt_d3d11_buffer_get_current_slot(snap->ib));
    if (!p)
       return false;
    uint32_t mn = 0, mx = 0;
@@ -1494,19 +1510,38 @@ ctx_Map_buffer(void *self, struct npt_d3d11_buffer *b, UINT Subresource,
 {
    struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
    struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
-   /* Inline WRITE_DISCARD path for small dynamic CBs (<= 16 KiB) on the
+   /* Inline WRITE_DISCARD path for small dynamic CB/VB/IB/SRV buffers
+    * (<= min(NPT_INLINE_WRITE_MAX_BYTES, ring_direct_cap)) on the
     * immediate context: skips map_pool shmem and defers upload until Draw/Dispatch. */
+   const uint32_t inline_bind_mask =
+      D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_VERTEX_BUFFER |
+      D3D11_BIND_INDEX_BUFFER | D3D11_BIND_SHADER_RESOURCE;
+   struct npt_ring *inline_ring = npt_com_self_ring(self);
+   const uint32_t inline_hdr =
+      (uint32_t)sizeof(struct npt_cmd_inline_write_resource);
+   uint32_t inline_cap = 0;
+   if (inline_ring && inline_ring->direct_size > inline_hdr) {
+      const uint32_t ring_direct_cap = (inline_ring->direct_size - inline_hdr) & ~7u;
+      inline_cap = NPT_INLINE_WRITE_MAX_BYTES < ring_direct_cap
+         ? NPT_INLINE_WRITE_MAX_BYTES : ring_direct_cap;
+   }
    if (aux && aux->has_desc && c && npt_defer_ctx_is_immediate(self, c) &&
        aux->desc.Usage == D3D11_USAGE_DYNAMIC &&
        (aux->desc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) &&
-       (aux->desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) &&
-       aux->byte_width > 0 && aux->byte_width <= NPT_INLINE_WRITE_MAX_BYTES &&
+       (aux->desc.BindFlags & inline_bind_mask) &&
+       !(aux->desc.BindFlags & ~inline_bind_mask) &&
+       aux->byte_width > 0 && aux->byte_width <= inline_cap &&
        Subresource == 0 && MapType == D3D11_MAP_WRITE_DISCARD && MapFlags == 0 &&
        !npt_d3d11_buffer_get_is_mapped(b)) {
       if (!aux->inline_buf)
          aux->inline_buf = malloc(aux->byte_width);
       if (aux->inline_buf) {
          npt_inline_pend_list_remove(aux);
+         npt_defer_tracker_sync_epoch(
+            &aux->defer_sync,
+            atomic_load_explicit(&npt_defer_sync_epoch, memory_order_acquire));
+         npt_defer_tracker_on_map(&aux->defer_sync, true);
+         npt_defer_pend_list_remove(aux);
          aux->inline_last_write = false;
          aux->index_size = 0;
          aux->readback_flush_pending = false;
@@ -2628,6 +2663,10 @@ ctx_End_override(void *self, ID3D11Asynchronous *pAsync)
          atomic_store_explicit(&slot->state, ((uint64_t)v) << 32,
                                memory_order_release);
       }
+      struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
+      aux->end_ctx_id = ((struct npt_com_base *)self)->base.id;
+      aux->end_flush_seq =
+         c ? atomic_load_explicit(&c->flush_seq, memory_order_acquire) : 0;
       aux->end_ns = npt_profile_now_ns();
    }
    npt_id3d11devicecontext_default_End(self, pAsync);
@@ -2676,11 +2715,28 @@ ctx_GetData_override(void *self, ID3D11Asynchronous *pAsync, void *pData,
    }
 
    /* Without DONOTFLUSH, D3D11 flushes so the query can complete: once
-    * per cycle is enough, the poll publishes the result. */
+    * per cycle is enough, the poll publishes the result.  Debounce
+    * back-to-back flushes across queries on the same context. */
    if (!(GetDataFlags & 0x1u /* D3D11_ASYNC_GETDATA_DONOTFLUSH */) &&
        aux->flushed_version != expected) {
-      aux->flushed_version = expected;
-      npt_id3d11devicecontext_default_Flush(self);
+      struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
+      const uint64_t ctx_id = ((struct npt_com_base *)self)->base.id;
+      if (c && aux->end_ctx_id == ctx_id &&
+          atomic_load_explicit(&c->flush_seq, memory_order_acquire) > aux->end_flush_seq) {
+         aux->flushed_version = expected;
+      } else {
+         const uint64_t prev =
+            c ? atomic_load_explicit(&c->last_flush_ns, memory_order_relaxed) : 0;
+         const uint64_t now = npt_profile_now_ns();
+         if (!c || !prev || !(now > prev && now - prev < 500000ull /* 500 us */)) {
+            aux->flushed_version = expected;
+            if (c)
+               atomic_store_explicit(&c->last_flush_ns, now, memory_order_relaxed);
+            npt_id3d11devicecontext_default_Flush(self);
+            if (c)
+               atomic_fetch_add_explicit(&c->flush_seq, 1, memory_order_release);
+         }
+      }
    }
    return NPT_S_FALSE;
 }
@@ -2702,16 +2758,22 @@ static void NPT_STDMETHODCALLTYPE
 ctx_Flush_override(void *self)
 {
    npt_inline_flush_all_pending(self);
+   struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
    npt_id3d11devicecontext_default_Flush(self);
+   if (c)
+      atomic_fetch_add_explicit(&c->flush_seq, 1, memory_order_release);
 }
 
 static void NPT_STDMETHODCALLTYPE
 ctx3_Flush1_override(void *self, D3D11_CONTEXT_TYPE ContextType, HANDLE hEvent)
 {
    npt_inline_flush_all_pending(self);
+   struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
    if (hEvent)
       npt_defer_on_gpu_sync();
    npt_id3d11devicecontext3_default_Flush1(self, ContextType, hEvent);
+   if (c)
+      atomic_fetch_add_explicit(&c->flush_seq, 1, memory_order_release);
 }
 
 static void NPT_STDMETHODCALLTYPE
@@ -3053,10 +3115,73 @@ ctx_RSSetScissorRects_override(void *self, UINT NumRects, const D3D11_RECT *pRec
       sc->shadow.rs_sc_count = NumRects;
       if (NumRects)
          memcpy(sc->shadow.rs_sc, pRects, NumRects * sizeof(*pRects));
-   } else if (sc && NumRects <= NPT_SHADOW_SCISSORS) {
+   } else if (sc) {
       sc->shadow.rs_sc_valid = false;
    }
    npt_id3d11devicecontext_default_RSSetScissorRects(self, NumRects, pRects);
+}
+
+static D3D11_DEVICE_CONTEXT_TYPE NPT_STDMETHODCALLTYPE
+ctx_GetType_override(void *self)
+{
+   struct npt_d3d11_context_aux *c = npt_defer_ctx_get(self);
+   if (!c)
+      return npt_id3d11devicecontext_default_GetType(self);
+   return npt_defer_ctx_is_immediate(self, c)
+      ? D3D11_DEVICE_CONTEXT_IMMEDIATE
+      : D3D11_DEVICE_CONTEXT_DEFERRED;
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_IAGetPrimitiveTopology_override(void *self, D3D11_PRIMITIVE_TOPOLOGY *pTopology)
+{
+   if (!pTopology)
+      return;
+   const bool multi_imm =
+      unlikely(atomic_load_explicit(&npt_imm_ctx_count, memory_order_acquire) > 1u);
+   if (!multi_imm) {
+      struct npt_d3d11_context_aux *sc = npt_shadow_ensure_owner(self);
+      if (sc && sc->shadow.ia_topo_valid) {
+         *pTopology = sc->shadow.ia_topo;
+         return;
+      }
+      npt_id3d11devicecontext_default_IAGetPrimitiveTopology(self, pTopology);
+      if (sc) {
+         sc->shadow.ia_topo = *pTopology;
+         sc->shadow.ia_topo_valid = true;
+      }
+      return;
+   }
+   npt_id3d11devicecontext_default_IAGetPrimitiveTopology(self, pTopology);
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx_RSGetScissorRects_override(void *self, UINT *pNumRects, D3D11_RECT *pRects)
+{
+   if (!pNumRects)
+      return;
+   const bool multi_imm =
+      unlikely(atomic_load_explicit(&npt_imm_ctx_count, memory_order_acquire) > 1u);
+   if (!multi_imm) {
+      struct npt_d3d11_context_aux *sc = npt_shadow_ensure_owner(self);
+      if (sc && sc->shadow.rs_sc_valid) {
+         const UINT available = sc->shadow.rs_sc_count;
+         const UINT requested = *pNumRects;
+         if (pRects) {
+            for (UINT i = 0; i < requested; i++) {
+               if (i < available)
+                  pRects[i] = sc->shadow.rs_sc[i];
+               else
+                  memset(&pRects[i], 0, sizeof(pRects[i]));
+            }
+            *pNumRects = available < requested ? available : requested;
+         } else {
+            *pNumRects = available;
+         }
+         return;
+      }
+   }
+   npt_id3d11devicecontext_default_RSGetScissorRects(self, pNumRects, pRects);
 }
 
 static void NPT_STDMETHODCALLTYPE
@@ -3202,8 +3327,11 @@ npt_overrides_d3d11_context_init(void)
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(RSSetViewports, ctx_RSSetViewports_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(RSGetViewports, ctx_RSGetViewports_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(IASetPrimitiveTopology, ctx_IASetPrimitiveTopology_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(IAGetPrimitiveTopology, ctx_IAGetPrimitiveTopology_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(GetType, ctx_GetType_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(RSSetState, ctx_RSSetState_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(RSSetScissorRects, ctx_RSSetScissorRects_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(RSGetScissorRects, ctx_RSGetScissorRects_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMSetBlendState, ctx_OMSetBlendState_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(OMSetDepthStencilState, ctx_OMSetDepthStencilState_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE_CONTEXT(CSSetUnorderedAccessViews, ctx_CSSetUnorderedAccessViews_override);
