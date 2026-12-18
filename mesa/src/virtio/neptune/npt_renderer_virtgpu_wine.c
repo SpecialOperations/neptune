@@ -246,9 +246,13 @@ npt_vgw_submit_cmd_sync(struct npt_renderer *r, const void *data, size_t size)
 
 static int
 npt_vgw_create_host_blob(struct npt_renderer *r,
-                         uint64_t blob_id, uint64_t size)
+                         uint64_t blob_id, uint64_t size,
+                         uint32_t *out_res_id)
 {
    struct npt_virtgpu_wine *gpu = (struct npt_virtgpu_wine *)r;
+
+   if (out_res_id)
+      *out_res_id = 0;
 
    size = align64(size, 4096);
 

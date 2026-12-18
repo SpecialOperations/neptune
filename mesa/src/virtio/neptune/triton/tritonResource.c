@@ -350,9 +350,9 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
             bind |= D3D11_BIND_SHADER_RESOURCE;
         /* A back buffer that reaches here only for BIND_PRESENT never asked
          * for MISC_SHARED, so its host storage would not be exportable and
-         * the export below would fail; force it on as the primary path
-         * above does. */
-        misc |= D3D11_RESOURCE_MISC_SHARED;
+         * the export below would fail; force it on with LINEAR_EXPORT as the
+         * primary path above does. */
+        misc |= D3D11_RESOURCE_MISC_SHARED | TRITON_D3D11_MISC_LINEAR_EXPORT;
     }
 
     D3D11_SUBRESOURCE_DATA *initData = tritonBuildInitData(pArgs);

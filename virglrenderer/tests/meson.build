@@ -128,6 +128,7 @@ if with_neptune
    neptune_tests = [
       ['test_neptune_init', 'test_neptune_init.c'],
       ['test_neptune_resource_update', 'test_neptune_resource_update.c'],
+      ['test_neptune_texture_copy', 'test_neptune_texture_copy.c'],
    ]
 
    # Neptune init forks the render server, so point at the in-tree

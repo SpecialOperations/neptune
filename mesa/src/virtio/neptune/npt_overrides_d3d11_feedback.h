@@ -43,9 +43,12 @@ struct npt_d3d11_query_aux {
     * mismatch and GetData returns S_FALSE. */
    _Atomic uint32_t local_version;
 
-   /* When the last End was issued (npt_profile_now_ns), and the cycle
-    * GetData last asked the host to flush for. */
+   /* When the last End was issued (npt_profile_now_ns), the context and
+    * flush sequence at End, and the cycle GetData last asked the host to
+    * flush for. */
    uint64_t end_ns;
+   uint64_t end_flush_seq;
+   uint64_t end_ctx_id;
    uint32_t flushed_version;
    /* GetData calls that found no result, to read the clock on a few. */
    uint32_t empty_polls;

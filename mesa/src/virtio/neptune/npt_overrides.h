@@ -13,8 +13,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+struct npt_device;
+
 void npt_overrides_d3d11_device_init(void);
 void npt_overrides_d3d11_context_init(void);
+void npt_defer_on_gpu_sync(void);
+uint64_t npt_d3d11_device_get_id(void *d3d11_device);
+void npt_defer_on_d3d11_device_destroyed(struct npt_device *dev,
+                                         uint64_t d3d11_dev_id);
 void npt_overrides_d3d11_buffer_init(void);
 void npt_overrides_d3d11_texture_init(void);
 void npt_overrides_d3d11_view_init(void);

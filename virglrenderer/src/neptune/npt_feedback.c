@@ -343,6 +343,9 @@ npt_feedback_poll(struct npt_context *ctx, uint32_t *skip)
 {
    if (!ctx)
       return;
+   if (likely(atomic_load_explicit((_Atomic uint32_t *)&ctx->feedback.pending_count,
+                                     memory_order_relaxed) == 0))
+      return;
    /* Amortize the deadline check; see NPT_FEEDBACK_POLL_CHECK_EVERY. */
    if (*skip) {
       (*skip)--;

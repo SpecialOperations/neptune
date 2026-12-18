@@ -50,6 +50,7 @@ struct npt_cs_encoder {
 
    uint8_t *cur;
    const uint8_t *end;
+   bool wrote_reply;
 };
 
 static inline int
@@ -131,6 +132,7 @@ npt_cs_encoder_acquire(struct npt_cs_encoder *enc)
       return false;
    }
    enc->stream.busy = true;
+   enc->wrote_reply = true;
    mtx_unlock(&enc->mutex);
    return true;
 }
@@ -191,7 +193,7 @@ struct npt_cs_decoder_saved_state {
  * every ring thread an exclusive line acquisition per handle argument.
  * Direct-mapped; flushed whole when the context's object generation moves
  * (any unregister / type change). */
-#define NPT_CS_LOOKUP_CACHE_SIZE 256u
+#define NPT_CS_LOOKUP_CACHE_SIZE 2048u
 struct npt_cs_lookup_entry {
    uint64_t id;
    void *host_ptr;
@@ -211,6 +213,10 @@ struct npt_cs_decoder {
    struct npt_cs_decoder_temp_pool temp_pool;
 
    uint64_t lookup_gen;
+   bool cache_synced_in_cmd;
+   uint64_t last_self_id;
+   void *last_self_ptr;
+   uint32_t last_self_type;
    struct npt_cs_lookup_entry lookup_cache[NPT_CS_LOOKUP_CACHE_SIZE];
 
    struct npt_cs_decoder_saved_state saved_state;

@@ -7,12 +7,33 @@
  * resolve logic live in npt_feedback.c.
  */
 
+#include "npt_com.h"
 #include "npt_context.h"
+#include "npt_event.h"
 #include "npt_feedback.h"
 #include "npt_overrides.h"
 
 #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
 #include "neptune-protocol/npt_protocol_host_id3d11devicecontext.h"
+#include "neptune-protocol/npt_protocol_host_id3d11fence.h"
+
+bool
+npt_d3d11_gate_seoc(void *fence, uint64_t value, void *signal_handle)
+{
+   PFN_ID3D11Fence_SetEventOnCompletion seoc = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11Fence_SetEventOnCompletion, npt_com_vtable(fence),
+      NPT_VTBL_ID3D11Fence_SetEventOnCompletion);
+   return seoc && NPT_SUCCEEDED(seoc(fence, value, (HANDLE)signal_handle));
+}
+
+bool
+npt_d3d11_gate_reached(void *fence, uint64_t value)
+{
+   PFN_ID3D11Fence_GetCompletedValue get = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11Fence_GetCompletedValue, npt_com_vtable(fence),
+      NPT_VTBL_ID3D11Fence_GetCompletedValue);
+   return get && get(fence) >= value;
+}
 
 /* Invoke the host's real Signal first so the queued advance is
  * visible to subsequent host D3D11 calls, then queue the per-fence

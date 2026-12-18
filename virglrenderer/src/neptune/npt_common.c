@@ -12,11 +12,16 @@
 static const struct debug_named_value npt_debug_options[] = {
    { "profile",     NPT_DEBUG_PROFILE,     "Enable host-side profiling" },
    { "fence_trace", NPT_DEBUG_FENCE_TRACE, "Per-frame fence/queue trace" },
+   { "object_diag", NPT_DEBUG_OBJECT_DIAG, "Track late/missed object lookups" },
    DEBUG_NAMED_VALUE_END
 };
 
 uint32_t npt_debug_flags;
 uint32_t npt_profile_period_ms;
+int npt_trace_texupd_budget;
+bool npt_trace_unmap_enabled;
+bool npt_disable_direct_map_pool;
+bool npt_disable_staging_pool;
 
 DEBUG_GET_ONCE_FLAGS_OPTION(npt_debug_flags, "NPT_DEBUG", npt_debug_options, 0)
 DEBUG_GET_ONCE_NUM_OPTION(npt_profile_period_ms_raw,
@@ -51,6 +56,12 @@ npt_debug_init(void)
    /* Clamp to a sane range so a huge value can't suppress dumps. */
    long v = debug_get_option_npt_profile_period_ms_raw();
    npt_profile_period_ms = (v > 0 && v < 60000) ? (uint32_t)v : 1000u;
+
+   const char *texupd = getenv("NPT_TRACE_TEXUPD");
+   npt_trace_texupd_budget = texupd ? atoi(texupd) : 0;
+   npt_trace_unmap_enabled = getenv("NPT_TRACE_UNMAP") != NULL;
+   npt_disable_direct_map_pool = getenv("NPT_DISABLE_DIRECT_MAP_POOL") != NULL;
+   npt_disable_staging_pool = getenv("NPT_DISABLE_STAGING_POOL") != NULL;
 }
 
 void

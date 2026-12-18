@@ -435,10 +435,13 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
    if (npt_gsc_device_removed(c))
       return NPT_DXGI_ERROR_DEVICE_REMOVED;
 
-   if (Flags & NPT_DXGI_PRESENT_TEST)
+   if (Flags & NPT_DXGI_PRESENT_TEST) {
+      if (npt_env_vr_headless_mirror())
+         return NPT_S_OK;
       return npt_gsc_test_occluded(
                 c, c->present_count % NPT_SC_PRESENT_IMAGES)
                 ? NPT_DXGI_STATUS_OCCLUDED : NPT_S_OK;
+   }
 
    /* Frame-time instrumentation (NPT_DEBUG=present_timing).  t0=entry,
     * t1=after backpressure, t2=after the host present work is issued,
@@ -447,6 +450,14 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
    uint64_t t0 = prof ? npt_profile_now_ns() : 0, t1 = t0, t2 = t0, t3 = t0;
 
    mtx_lock(&c->present_mutex);
+
+   if (npt_env_vr_headless_mirror()) {
+      c->present_count++;
+      npt_profile_present_marker();
+      mtx_unlock(&c->present_mutex);
+      npt_gsc_frame_latency_release(c);
+      return NPT_S_OK;
+   }
 
    if (!c->wsi_initialized && !c->wsi_failed)
       gsc12_ensure_wsi(s);
