@@ -161,7 +161,7 @@ struct npt_context {
       uint32_t cap;
    } sync_maps;
 
-#define NPT_STAGING_POOL_MAX_ENTRIES 16u
+#define NPT_STAGING_POOL_MAX_ENTRIES 64u
 #define NPT_STAGING_POOL_MAX_BYTES   (32u * 1024u * 1024u)
 #define NPT_STAGING_POOL_IDLE_NS     (2000000000ull)
 

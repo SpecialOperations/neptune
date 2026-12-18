@@ -57,6 +57,14 @@ void npt_event_release_token(struct npt_device *dev, uint64_t token);
 uint64_t npt_event_gate_arm(struct npt_device *dev, uint64_t fence_obj_id,
                             uint64_t value);
 
+/* Persistent-gate present fence arm: avoids per-frame REGISTER/RELEASE
+ * event proxy churn by reusing the host ring's persistent gate event.
+ * Pair with npt_event_gate_release_ring once the returned fd retires. */
+int npt_event_gate_arm_fd(struct npt_device *dev, uint64_t fence_obj_id,
+                          uint64_t value, bool is_d3d11,
+                          uint32_t *out_ring_idx);
+void npt_event_gate_release_ring(struct npt_device *dev, uint32_t ring_idx);
+
 #if defined(_WIN32) || defined(__WINE__)
 /* Per-thread cached auto-reset Win32 event (HANDLE) for guest-local
  * blocking waits (the SetEventOnCompletion(v, NULL) form).  Never

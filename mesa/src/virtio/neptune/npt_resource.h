@@ -233,6 +233,7 @@ bool npt_d3d11_texture_get_is_mapped(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_usage(const struct npt_d3d11_texture *t);
 struct npt_d3d11_texture_aux;
 const struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux_const(const struct npt_d3d11_texture *t);
+struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux(struct npt_d3d11_texture *t);
 void npt_d3d11_texture_set_mapped_state(struct npt_d3d11_texture *t,
                                         uint32_t subresource,
                                         uint32_t row_pitch,
@@ -326,7 +327,34 @@ struct npt_d3d11_buffer_aux {
    /* Bounds of the last indexed draw, valid until the next Map. */
    uint32_t index_offset, index_count, index_min, index_max;
    uint8_t index_size;
+   bool host_dirty_from_gpu;
+   bool cpu_written;
+   bool readback_flush_pending;
+   _Atomic bool ia_bound_ever;
+   /* Inline WRITE_DISCARD shadow + deferred CB write state (<= 16 KiB). */
+   uint8_t *inline_buf;
+   struct list_head inline_pend_head;
+   struct npt_ring *inline_ring;
+   uint64_t inline_ctx_id;
+   bool in_inline_pend_list;
+   bool inline_mapped;
+   bool inline_last_write;
+   /* Coarse static IB min/max bounds cache (1024-index blocks). */
+   struct npt_static_ib_block {
+      uint32_t min_idx;
+      uint32_t max_idx;
+   } *ib_blocks16, *ib_blocks32;
+   uint32_t ib_blocks16_count;
+   uint32_t ib_blocks32_count;
+   bool ib_blocks_valid;
 };
+
+#define NPT_STATIC_IB_BLOCK_SHIFT 10u
+#define NPT_STATIC_IB_BLOCK_SIZE  (1u << NPT_STATIC_IB_BLOCK_SHIFT)
+
+void npt_d3d11_buffer_build_static_ib(struct npt_d3d11_buffer *b,
+                                      const void *data, uint32_t byte_width);
+void npt_d3d11_buffer_invalidate_static_ib(struct npt_d3d11_buffer *b);
 
 struct npt_d3d11_buffer_aux *npt_d3d11_buffer_get_aux(struct npt_d3d11_buffer *b);
 /* Obelisk: called with the wrapper when a buffer is destroyed (drops it from the deferred-sync bindings). */
@@ -351,7 +379,9 @@ struct npt_d3d11_texture_aux {
    uint32_t cached_row_pitch, cached_depth_pitch;
    uint32_t cached_pitch_subresource;
    bool host_dirty_from_gpu;
+   bool readback_flush_pending;
    uint64_t cpu_written_sub_mask;
+   uint32_t last_written_sub;
    /* Per-Map state for the matching Unmap. */
    uint32_t last_map_subresource;
    uint32_t last_map_row_pitch;

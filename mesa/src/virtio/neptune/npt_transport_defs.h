@@ -207,6 +207,7 @@ struct npt_cmd_com_query_version_reply {
 #define NPT_TRANSPORT_RESOURCE_UNMAP                 2u
 #define NPT_TRANSPORT_RESOURCE_EXECUTE_CMD_STREAM    3u
 #define NPT_TRANSPORT_RESOURCE_CREATE_HEAP_FROM_SHMEM 4u
+#define NPT_TRANSPORT_RESOURCE_INLINE_WRITE          5u
 
 /* UpdateSubresource(1) wire path; also serves D3D11_SUBRESOURCE_DATA
  * pSysMem.  D3D12 WriteToSubresource has identical shape (same box
@@ -323,6 +324,21 @@ struct npt_cmd_unmap_resource {
    uint32_t access_flags;
    /* Byte offset within shmem_res_id; single-region callers leave 0. */
    uint32_t shmem_offset;
+};
+
+/* Inline write for small dynamic WRITE_DISCARD buffers (<= 16 KiB):
+ * embeds payload directly in the ring stream instead of map_pool shmem. */
+#define NPT_INLINE_WRITE_MAX_BYTES 16384u
+
+struct npt_cmd_inline_write_resource {
+   struct npt_command_header header;
+   uint64_t context_id;
+   uint64_t resource_id;
+   uint32_t subresource;
+   uint32_t byte_size;
+   uint32_t access_flags;
+   uint32_t pad;
+   /* followed by `byte_size` bytes of payload, 8-byte aligned */
 };
 
 struct npt_cmd_unmap_resource_reply {
@@ -499,12 +515,13 @@ struct npt_cmd_release_event {
  * asynchronously by NUMERIC fd, and fd-number reuse after retirement
  * let a late fire signal the NEXT gate, giving systematic
  * stale-by-one readbacks.) */
+#define NPT_GATE_WAIT_FLAG_D3D11 (1u << 0)
 struct npt_cmd_gate_wait {
    struct npt_command_header header;
    uint64_t fence_id; /* npt object id of the (drain) fence */
    uint64_t value;
    uint32_t ring_idx;
-   uint32_t pad;
+   uint32_t flags;
 };
 
 struct npt_cmd_gate_wait_reply {

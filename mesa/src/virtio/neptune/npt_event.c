@@ -12,6 +12,7 @@
 #include "npt_dispatch.h"
 #include "npt_renderer.h"
 #include "npt_ring.h"
+#include "npt_transport_defs.h"
 #include "util/os_time.h"
 #include "nptunix/npt_unixlib.h"
 
@@ -710,7 +711,7 @@ npt_event_gate_arm(struct npt_device *dev, uint64_t fence_obj_id,
    uint64_t kmd_token = npt_renderer_arm_gate_fence(dev->renderer, ring_idx);
    bool arm_ok = kmd_token != 0 &&
       npt_dispatch_event_gate_wait(event_gate_transport_ring(dev, st),
-                                   fence_obj_id, value, ring_idx);
+                                   fence_obj_id, value, ring_idx, 0u);
    mtx_unlock(&st->arm_mutex);
 
    if (!kmd_token)
@@ -726,4 +727,45 @@ npt_event_gate_arm(struct npt_device *dev, uint64_t fence_obj_id,
       return 0;
    }
    return kmd_token;
+}
+
+int
+npt_event_gate_arm_fd(struct npt_device *dev, uint64_t fence_obj_id,
+                      uint64_t value, bool is_d3d11, uint32_t *out_ring_idx)
+{
+   if (!dev || !dev->event || !fence_obj_id)
+      return -1;
+   struct npt_event_state *st = dev->event;
+
+   mtx_lock(&st->arm_mutex);
+   const uint32_t ring_idx = event_pick_ring(st);
+   int sync_fd = npt_renderer_submit_present_fence(dev->renderer, ring_idx);
+   const uint32_t flags = is_d3d11 ? NPT_GATE_WAIT_FLAG_D3D11 : 0u;
+   bool arm_ok = sync_fd >= 0 &&
+      npt_dispatch_event_gate_wait(event_gate_transport_ring(dev, st),
+                                   fence_obj_id, value, ring_idx, flags);
+   if (arm_ok)
+      event_ring_hold(st, ring_idx);
+   mtx_unlock(&st->arm_mutex);
+
+   if (sync_fd < 0)
+      return -1;
+   if (!arm_ok) {
+      close_fd(sync_fd);
+      return -1;
+   }
+   if (out_ring_idx)
+      *out_ring_idx = ring_idx;
+   return sync_fd;
+}
+
+void
+npt_event_gate_release_ring(struct npt_device *dev, uint32_t ring_idx)
+{
+   struct npt_event_state *st = dev ? dev->event : NULL;
+   if (!st)
+      return;
+   mtx_lock(&st->arm_mutex);
+   event_ring_drop(st, ring_idx);
+   mtx_unlock(&st->arm_mutex);
 }

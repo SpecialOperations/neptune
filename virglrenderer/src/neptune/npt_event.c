@@ -129,7 +129,8 @@ event_fd_dup_wait_fd(const struct npt_event_fd *fd)
       return -1;
 
    const int flags = fcntl(wait_fd, F_GETFL);
-   if (flags < 0 || fcntl(wait_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+   if (flags < 0 ||
+       (!(flags & O_NONBLOCK) && fcntl(wait_fd, F_SETFL, flags | O_NONBLOCK) < 0)) {
       npt_log("event: O_NONBLOCK on the wait fd failed: %s", strerror(errno));
       close(wait_fd);
       return -1;
@@ -249,7 +250,7 @@ npt_event_fini(struct npt_context *ctx)
                             &ctx->event_pending_arms, head) {
       if (p->check_fence) {
          if (p->ring_idx < ARRAY_SIZE(gate_pinned) &&
-             !npt_d3d12_gate_reached(p->check_fence, p->check_value))
+             !npt_gate_reached(p->check_fence, p->check_is_d3d11, p->check_value))
             gate_pinned[p->ring_idx] = true;
          npt_d3d12_gate_release(p->check_fence);
       }
@@ -499,7 +500,7 @@ npt_event_proxy_unref_locked(struct npt_context *ctx,
  * retirement (see npt_cmd_gate_wait). */
 bool
 npt_event_gate_wait(struct npt_context *ctx, void *fence, uint64_t value,
-                    uint32_t ring_idx)
+                    uint32_t ring_idx, bool is_d3d11)
 {
    if (!fence || ring_idx >= ARRAY_SIZE(ctx->gate_ring))
       return false;
@@ -524,7 +525,7 @@ npt_event_gate_wait(struct npt_context *ctx, void *fence, uint64_t value,
     * instant fire is observable on the first poll.  The library only
     * borrows the signal handle, which the per-ring gate keeps alive. */
    npt_d3d12_gate_addref(fence);
-   if (!npt_d3d12_gate_seoc(fence, value, event_fd_signal_handle(gate))) {
+   if (!npt_gate_seoc(fence, is_d3d11, value, event_fd_signal_handle(gate))) {
       npt_d3d12_gate_release(fence);
       close(dup_fd);
       mtx_unlock(&ctx->event_mutex);
@@ -542,6 +543,7 @@ npt_event_gate_wait(struct npt_context *ctx, void *fence, uint64_t value,
          .fd = dup_fd,
          .check_fence = fence,
          .check_value = value,
+         .check_is_d3d11 = is_d3d11,
       };
       event_pair_parked(ctx, parked, &paired);
       return true;
@@ -559,6 +561,7 @@ npt_event_gate_wait(struct npt_context *ctx, void *fence, uint64_t value,
    p->proxy = NULL;
    p->check_fence = fence;
    p->check_value = value;
+   p->check_is_d3d11 = is_d3d11;
    list_addtail(&p->head, &ctx->event_pending_arms);
 
    mtx_unlock(&ctx->event_mutex);
@@ -615,6 +618,7 @@ npt_event_pop_arm_or_park_fence(struct npt_context *ctx, uint32_t ring_idx,
          out->fd = fd;
          out->check_fence = p->check_fence;
          out->check_value = p->check_value;
+         out->check_is_d3d11 = p->check_is_d3d11;
          list_del(&p->head);
          if (p->proxy) {
             /* AUTO_RELEASE: transfer the arm reference to the caller's

@@ -4,6 +4,7 @@
  */
 
 #include "npt_com.h"
+#include "npt_defer_sync.h"
 #include "npt_device.h"
 #include "npt_overrides.h"
 #include "npt_renderer.h"
@@ -175,7 +176,8 @@ alloc_slot_locked(struct npt_d3d_map_ring *r, uint32_t idx)
     * calls, so the first slot of a freshly-grown pool is naturally
     * registered in time.  Pure-async lifecycles would need explicit
     * handling. */
-   (void)fresh;
+   if (fresh && !rndr->shmem_create_host_visible && dev->ring)
+      npt_ring_force_roundtrip(dev->ring);
    r->slots[idx].shmem = s;
    r->slots[idx].shmem_res_id = s->res_id;
    r->slots[idx].offset = (uint32_t)off;
@@ -319,6 +321,9 @@ npt_d3d11_buffer_aux_destroy(void *aux_raw)
    if (npt_d3d11_buffer_destroy_hook)
       npt_d3d11_buffer_destroy_hook(aux->com);
    npt_d3d_map_ring_fini(&aux->map_ring);
+   free(aux->inline_buf);
+   free(aux->ib_blocks16);
+   free(aux->ib_blocks32);
    free(aux);
 }
 
@@ -334,7 +339,79 @@ npt_d3d11_buffer_aux_init(struct npt_com_base *com,
    aux->d3d11_dev_id = npt_d3d11_device_get_id(com->base.parent);
    list_inithead(&aux->pend_head);
    aux->in_pend_list = false;
+   list_inithead(&aux->inline_pend_head);
+   aux->in_inline_pend_list = false;
    (void)dev; (void)host_id;
+}
+
+static struct npt_static_ib_block *
+build_static_ib_blocks(const uint8_t *data, uint32_t byte_width, uint32_t isz,
+                       struct npt_static_ib_block *reuse, uint32_t reuse_cap,
+                       uint32_t *out_count)
+{
+   const uint32_t total_indices = byte_width / isz;
+   if (!total_indices) {
+      free(reuse);
+      *out_count = 0;
+      return NULL;
+   }
+   const uint32_t block_cnt =
+      (total_indices + NPT_STATIC_IB_BLOCK_SIZE - 1u) >> NPT_STATIC_IB_BLOCK_SHIFT;
+   struct npt_static_ib_block *blocks = (block_cnt <= reuse_cap && reuse)
+      ? reuse
+      : realloc(reuse, (size_t)block_cnt * sizeof(*blocks));
+   if (!blocks) {
+      *out_count = 0;
+      return reuse;
+   }
+   for (uint32_t b = 0; b < block_cnt; b++) {
+      const uint32_t first = b << NPT_STATIC_IB_BLOCK_SHIFT;
+      const uint32_t rem = total_indices - first;
+      const uint32_t cnt = rem < NPT_STATIC_IB_BLOCK_SIZE ? rem : NPT_STATIC_IB_BLOCK_SIZE;
+      uint32_t mn = UINT32_MAX, mx = 0;
+      npt_defer_scan_indices(data + (size_t)first * isz, cnt, isz, &mn, &mx);
+      blocks[b].min_idx = mn;
+      blocks[b].max_idx = mx;
+   }
+   *out_count = block_cnt;
+   return blocks;
+}
+
+void
+npt_d3d11_buffer_build_static_ib(struct npt_d3d11_buffer *b,
+                                 const void *data, uint32_t byte_width)
+{
+   struct npt_d3d11_buffer_aux *aux = buf_aux(b);
+   if (!aux || !data || !byte_width || byte_width > (16u * 1024u * 1024u))
+      return;
+   if (!aux->has_desc || !(aux->desc.BindFlags & D3D11_BIND_INDEX_BUFFER))
+      return;
+   if (aux->desc.Usage != D3D11_USAGE_DEFAULT &&
+       aux->desc.Usage != D3D11_USAGE_IMMUTABLE)
+      return;
+   if (aux->desc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT))
+      return;
+   if (aux->desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED |
+                              D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                              D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+      return;
+
+   uint32_t c16 = 0, c32 = 0;
+   aux->ib_blocks16 = build_static_ib_blocks(
+      data, byte_width, 2u, aux->ib_blocks16, aux->ib_blocks16_count, &c16);
+   aux->ib_blocks16_count = c16;
+   aux->ib_blocks32 = build_static_ib_blocks(
+      data, byte_width, 4u, aux->ib_blocks32, aux->ib_blocks32_count, &c32);
+   aux->ib_blocks32_count = c32;
+   aux->ib_blocks_valid = (c16 > 0 || c32 > 0);
+}
+
+void
+npt_d3d11_buffer_invalidate_static_ib(struct npt_d3d11_buffer *b)
+{
+   struct npt_d3d11_buffer_aux *aux = buf_aux(b);
+   if (aux)
+      aux->ib_blocks_valid = false;
 }
 
 struct npt_d3d11_buffer_aux *
@@ -838,7 +915,7 @@ bool
 npt_d3d11_texture_has_desc(const struct npt_d3d11_texture *t)
 {
    const struct npt_d3d11_texture_aux *aux = tex_aux(t);
-   return aux && aux->bytes_per_pixel != 0;
+   return aux && aux->width != 0;
 }
 
 bool
@@ -846,8 +923,9 @@ npt_d3d11_texture_is_mappable(const struct npt_d3d11_texture *t)
 {
    const struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux) return false;
-   if (aux->bytes_per_pixel == 0 ||
-       aux->width == 0 || aux->height == 0 || aux->depth == 0)
+   if (aux->width == 0 || aux->height == 0 || aux->depth == 0)
+      return false;
+   if (npt_dxgi_format_row_bytes(aux->format, aux->width) == 0)
       return false;
    if (aux->usage == D3D11_USAGE_DYNAMIC)
       return (aux->cpu_access_flags & D3D11_CPU_ACCESS_WRITE) != 0;
@@ -989,10 +1067,11 @@ npt_d3d11_texture_ensure_map_shmem(struct npt_d3d11_texture *t)
    if (!npt_d3d11_texture_is_mappable(t)) return false;
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux) return false;
-   const uint32_t row_bytes = aux->width * aux->bytes_per_pixel;
+   const uint32_t row_bytes = npt_dxgi_format_row_bytes(aux->format, aux->width);
    const uint32_t aligned_row_pitch = (row_bytes + 255u) & ~255u;
+   const uint32_t rows = npt_dxgi_format_subresource_rows(aux->format, aux->height);
    const uint64_t per_slot = (uint64_t)aligned_row_pitch *
-                             (uint64_t)aux->height *
+                             (uint64_t)rows *
                              (uint64_t)aux->depth;
    const uint64_t aligned_slot = (per_slot + 63u) & ~(uint64_t)63u;
    /* Per-slot cap: the same per-transfer bound as one RESOURCE_UPDATE.
@@ -1008,6 +1087,9 @@ npt_d3d11_texture_ensure_map_shmem(struct npt_d3d11_texture *t)
 }
 
 const struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux_const(const struct npt_d3d11_texture *t)
+{ return tex_aux(t); }
+
+struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux(struct npt_d3d11_texture *t)
 { return tex_aux(t); }
 
 uint32_t npt_d3d11_texture_get_usage(const struct npt_d3d11_texture *t)
@@ -1143,6 +1225,7 @@ void npt_d3d11_texture_mark_sub_written(struct npt_d3d11_texture *t, uint32_t su
 {
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux) return;
+   aux->last_written_sub = subresource;
    if (subresource < 64u)
       aux->cpu_written_sub_mask |= (1ull << subresource);
    else

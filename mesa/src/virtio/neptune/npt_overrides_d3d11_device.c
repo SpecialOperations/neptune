@@ -119,8 +119,12 @@ dev_CreateBuffer_override(void *self,
       if (b && pInitialData && pInitialData->pSysMem && pDesc &&
           pDesc->ByteWidth > 0) {
          struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
-         if (aux)
+         if (aux) {
             aux->defer = 0;
+            aux->host_dirty_from_gpu = true;
+         }
+         npt_d3d11_buffer_build_static_ib(b, pInitialData->pSysMem,
+                                          pDesc->ByteWidth);
       }
       if (ppBuffer) {
          *ppBuffer = (ID3D11Buffer *)b;

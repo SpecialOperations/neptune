@@ -68,6 +68,7 @@
 #define NPT_DARWIN_SHARED_TEXTURE_MAGIC  0x58544D44u /* 'DMTX' */
 #define NPT_DARWIN_SHARED_HANDLE_VERSION 2u
 #define NPT_LOCAL_SHARED_MAX_ENTRIES     4096u
+#define NPT_D3D11_MISC_LINEAR_EXPORT     0x40000000u
 
 struct npt_darwin_shared_texture {
    uint32_t magic;
@@ -264,18 +265,61 @@ _Static_assert(offsetof(struct npt_vr_mach_msg, flags) == 64, "flags offset");
 static _Atomic uint64_t g_npt_vr_mach_seq = 1;
 
 static bool
+npt_vr_needs_linear_export(void)
+{
+   char sock_path[128];
+   int n = snprintf(sock_path, sizeof(sock_path),
+                    "/tmp/obelisk-vr-dmtx-%u.sock", (unsigned)getuid());
+   if (n <= 0 || (size_t)n >= sizeof(sock_path) || access(sock_path, F_OK) != 0)
+      return false;
+
+   static _Atomic uint64_t cached_state = 0; /* (ts_ms << 2) | (valid << 1) | val */
+   const uint64_t now_ms = npt_shared_now_ns() / 1000000ull;
+   const uint64_t state = atomic_load_explicit(&cached_state, memory_order_relaxed);
+   if ((state & 2ull) != 0ull) {
+      const uint64_t prev_ms = state >> 2;
+      if (now_ms >= prev_ms && (now_ms - prev_ms) < 1000ull)
+         return (state & 1ull) != 0ull;
+   }
+
+   bool need = true;
+   char svc[64];
+   snprintf(svc, sizeof(svc), "com.obelisk.vr.dmtx.%u", (unsigned)getuid());
+   mach_port_t remote = MACH_PORT_NULL;
+   kern_return_t kr = bootstrap_look_up(bootstrap_port, svc, &remote);
+   if (kr == KERN_SUCCESS && remote != MACH_PORT_NULL) {
+      mach_port_deallocate(mach_task_self(), remote);
+      need = false;
+   } else {
+      if (remote != MACH_PORT_NULL)
+         mach_port_deallocate(mach_task_self(), remote);
+   }
+
+   atomic_store_explicit(&cached_state, (now_ms << 2) | 2ull | (need ? 1ull : 0ull),
+                         memory_order_relaxed);
+   return need;
+}
+
+static bool
 npt_vr_send_mach_ports(mach_port_t iosurf_port, mach_port_t event_port,
                        uint64_t mach_token, uint32_t flags)
 {
-   if (iosurf_port == MACH_PORT_NULL)
+   if (iosurf_port == MACH_PORT_NULL) {
+      npt_log("shared: VR DMTX export failed: null iosurface mach port");
       return false;
+   }
 
    char svc[64];
    snprintf(svc, sizeof(svc), "com.obelisk.vr.dmtx.%u", (unsigned)getuid());
    mach_port_t remote = MACH_PORT_NULL;
-   if (bootstrap_look_up(bootstrap_port, svc, &remote) != KERN_SUCCESS ||
-       remote == MACH_PORT_NULL)
+   kern_return_t kr = bootstrap_look_up(bootstrap_port, svc, &remote);
+   if (kr != KERN_SUCCESS || remote == MACH_PORT_NULL) {
+      npt_log("shared: VR DMTX export failed: bootstrap_look_up(%s) kr=%d port=0x%x",
+              svc, (int)kr, (unsigned)remote);
+      if (remote != MACH_PORT_NULL)
+         mach_port_deallocate(mach_task_self(), remote);
       return false;
+   }
 
    struct npt_vr_mach_msg msg;
    memset(&msg, 0, sizeof(msg));
@@ -303,6 +347,8 @@ npt_vr_send_mach_ports(mach_port_t iosurf_port, mach_port_t event_port,
                                    sizeof(msg), 0, MACH_PORT_NULL, 100,
                                    MACH_PORT_NULL);
    mach_port_deallocate(mach_task_self(), remote);
+   if (mr != KERN_SUCCESS)
+      npt_log("shared: VR DMTX export failed: mach_msg mr=0x%x", (unsigned)mr);
    return mr == KERN_SUCCESS;
 }
 
@@ -320,12 +366,17 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
    addr.sun_family = AF_UNIX;
    int path_len = snprintf(addr.sun_path, sizeof(addr.sun_path),
                            "/tmp/obelisk-vr-dmtx-%u.sock", (unsigned)getuid());
-   if (path_len <= 0 || (size_t)path_len >= sizeof(addr.sun_path))
+   if (path_len <= 0 || (size_t)path_len >= sizeof(addr.sun_path)) {
+      npt_log("shared: VR DMTX export failed: socket path truncated");
       return;
+   }
 
    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
-   if (sock < 0)
+   if (sock < 0) {
+      npt_log("shared: VR DMTX export failed: socket errno=%d (%s)",
+              errno, strerror(errno));
       return;
+   }
 
    int one = 1;
    setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -333,6 +384,9 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+      if (errno != ENOENT)
+         npt_log("shared: VR DMTX export failed: connect(%s) errno=%d (%s)",
+                 addr.sun_path, errno, strerror(errno));
       close(sock);
       return;
    }
@@ -395,6 +449,9 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
       mach_port_deallocate(mach_task_self(), iosurf_port);
 
    if (!mach_sent && pod->fd < 0) {
+      npt_log("shared: VR DMTX export failed: token=0x%" PRIx64
+              " no Mach port and no shm fd (ver=%u fd=%d iosurf_id=%u port=0x%x)",
+              token, pod->version, pod->fd, iosurf_id, (unsigned)iosurf_port);
       close(sock);
       return;
    }
@@ -454,12 +511,17 @@ npt_vr_export_dmtx(uint64_t token, const struct npt_darwin_shared_texture *pod,
    }
 
    ssize_t sent = sendmsg(sock, &msg, 0);
+   const int send_err = errno;
    close(sock);
    if (sent == (ssize_t)iov.iov_len) {
       npt_log("shared: exported VR DMTX v%u token=0x%" PRIx64 " (%ux%u fmt=%u stride=%" PRIu64 "%s)",
               mach_sent ? 2u : 1u, token, pod->width, pod->height,
               pod->dxgi_format, pod->stride,
               mach_sent ? " mach-iosurface" : "");
+   } else {
+      npt_log("shared: VR DMTX export failed: sendmsg token=0x%" PRIx64
+              " sent=%zd/%zu errno=%d (%s)",
+              token, sent, iov.iov_len, send_err, strerror(send_err));
    }
 }
 
@@ -858,16 +920,27 @@ override_ID3D11Device_CreateTexture2D(
       }
    }
 #ifdef __APPLE__
-   if (args->pDesc && (args->pDesc->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) {
+   if (args->pDesc &&
+       (args->pDesc->MiscFlags & (D3D11_RESOURCE_MISC_SHARED |
+                                  D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                                  D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) {
       D3D11_TEXTURE2D_DESC desc = *args->pDesc;
       uint32_t orig_misc = desc.MiscFlags;
-      desc.MiscFlags &= ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-      if (!(desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)))
-         desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
-      args->ret = original(args->_self, &desc, args->pInitialData, args->ppTexture2D);
-      npt_log("shared: CreateTexture2D %ux%u fmt=%u misc=0x%x->0x%x -> hr=0x%x",
-              desc.Width, desc.Height, desc.Format, orig_misc, desc.MiscFlags, args->ret);
-      return args->ret;
+      if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) {
+         desc.MiscFlags &= ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+         if (!(desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)))
+            desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+      }
+      if (!(desc.MiscFlags & NPT_D3D11_MISC_LINEAR_EXPORT) &&
+          (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) &&
+          npt_vr_needs_linear_export())
+         desc.MiscFlags |= NPT_D3D11_MISC_LINEAR_EXPORT;
+      if (desc.MiscFlags != orig_misc) {
+         args->ret = original(args->_self, &desc, args->pInitialData, args->ppTexture2D);
+         npt_log("shared: CreateTexture2D %ux%u fmt=%u misc=0x%x->0x%x -> hr=0x%x",
+                 desc.Width, desc.Height, desc.Format, orig_misc, desc.MiscFlags, args->ret);
+         return args->ret;
+      }
    }
 #endif
    args->ret = original(args->_self, args->pDesc, args->pInitialData, args->ppTexture2D);
@@ -903,16 +976,27 @@ override_ID3D11Device3_CreateTexture2D1(
       }
    }
 #ifdef __APPLE__
-   if (args->pDesc1 && (args->pDesc1->MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE)) {
+   if (args->pDesc1 &&
+       (args->pDesc1->MiscFlags & (D3D11_RESOURCE_MISC_SHARED |
+                                   D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                                   D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) {
       D3D11_TEXTURE2D_DESC1 desc = *args->pDesc1;
       uint32_t orig_misc = desc.MiscFlags;
-      desc.MiscFlags &= ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-      if (!(desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)))
-         desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
-      args->ret = original(args->_self, &desc, args->pInitialData, args->ppTexture2D);
-      npt_log("shared: CreateTexture2D1 %ux%u fmt=%u misc=0x%x->0x%x -> hr=0x%x",
-              desc.Width, desc.Height, desc.Format, orig_misc, desc.MiscFlags, args->ret);
-      return args->ret;
+      if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) {
+         desc.MiscFlags &= ~D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+         if (!(desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)))
+            desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+      }
+      if (!(desc.MiscFlags & NPT_D3D11_MISC_LINEAR_EXPORT) &&
+          (desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)) &&
+          npt_vr_needs_linear_export())
+         desc.MiscFlags |= NPT_D3D11_MISC_LINEAR_EXPORT;
+      if (desc.MiscFlags != orig_misc) {
+         args->ret = original(args->_self, &desc, args->pInitialData, args->ppTexture2D);
+         npt_log("shared: CreateTexture2D1 %ux%u fmt=%u misc=0x%x->0x%x -> hr=0x%x",
+                 desc.Width, desc.Height, desc.Format, orig_misc, desc.MiscFlags, args->ret);
+         return args->ret;
+      }
    }
 #endif
    args->ret = original(args->_self, args->pDesc1, args->pInitialData, args->ppTexture2D);

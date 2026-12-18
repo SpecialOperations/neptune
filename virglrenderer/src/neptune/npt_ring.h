@@ -107,9 +107,8 @@ struct npt_ring {
    uint64_t virtqueue_seqno;
    uint32_t published_head;
    uint64_t heartbeat_seq;
-   atomic_bool shared_wake;
-   atomic_uint shared_wait_state;
-   atomic_uint wake_gen;
+   atomic_bool private_wake;
+   _Atomic uint32_t wake_state;
 };
 
 /* Caller holds ring->mutex. */

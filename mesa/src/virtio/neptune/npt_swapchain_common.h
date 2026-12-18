@@ -72,6 +72,8 @@ struct npt_gsc_present_entry {
    uint32_t signal_event_id;
    uint64_t wait_value;
    uint64_t signal_value;
+   bool     has_gate_ring;
+   uint32_t gate_ring_idx;
 };
 
 struct npt_guest_swapchain_common {
@@ -102,6 +104,7 @@ struct npt_guest_swapchain_common {
    uint64_t wsi;
    void *present_tex[NPT_SC_PRESENT_IMAGES];
    uint64_t present_tex_id[NPT_SC_PRESENT_IMAGES];
+   uint32_t present_blob_res_id[NPT_SC_PRESENT_IMAGES];
    /* ++ at present, -- per X IDLE_NOTIFY (drain thread). */
    _Atomic uint32_t image_inflight[NPT_SC_PRESENT_IMAGES];
    /* Auto-reset event the drain thread signals on each release so the

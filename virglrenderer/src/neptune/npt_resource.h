@@ -82,6 +82,13 @@ npt_resource_unmap_batch(struct npt_context *ctx,
                          const struct npt_unmap_batch_item *items,
                          uint32_t count);
 
+HRESULT
+npt_resource_inline_write(struct npt_context *ctx,
+                          struct npt_cs_decoder *dec,
+                          uint64_t context_id, uint64_t resource_id,
+                          uint32_t subresource, uint32_t byte_size,
+                          uint32_t access_flags, const void *data);
+
 void npt_staging_pool_init(struct npt_context *ctx);
 void npt_staging_pool_fini(struct npt_context *ctx);
 void *npt_staging_pool_acquire(struct npt_context *ctx, void *device,

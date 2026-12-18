@@ -395,6 +395,17 @@ npt_device_destroy_drain_wrapper(uint64_t host_id, void *wrapper,
    npt_com_force_destroy(com);
 }
 
+static inline uint32_t
+staging_pitch_hash(uint32_t dimension, uint32_t format,
+                   uint32_t texture_layout,
+                   uint32_t mip_w, uint32_t mip_h, uint32_t mip_d)
+{
+   uint64_t h = ((uint64_t)dimension << 48) ^ ((uint64_t)texture_layout << 32) ^ format;
+   h = (h ^ ((uint64_t)mip_w << 17) ^ ((uint64_t)mip_h << 33) ^ mip_d) * 0x9e3779b97f4a7c15ull;
+   h ^= h >> 30;
+   return (uint32_t)h & (NPT_STAGING_PITCH_CAP - 1u);
+}
+
 bool
 npt_device_lookup_staging_pitch(struct npt_device *dev,
                                 uint32_t dimension, uint32_t format,
@@ -404,11 +415,16 @@ npt_device_lookup_staging_pitch(struct npt_device *dev,
 {
    if (!dev || !dimension || !mip_w || !mip_h || !mip_d)
       return false;
+   const uint32_t base =
+      staging_pitch_hash(dimension, format, texture_layout, mip_w, mip_h, mip_d);
    bool hit = false;
    mtx_lock(&dev->staging_pitch_mutex);
-   for (uint32_t i = 0; i < 128u; i++) {
-      const struct npt_staging_pitch_entry *e = &dev->staging_pitches[i];
-      if (e->row_pitch && e->dimension == dimension && e->format == format &&
+   for (uint32_t probe = 0; probe < 8u; probe++) {
+      const struct npt_staging_pitch_entry *e =
+         &dev->staging_pitches[(base + probe) & (NPT_STAGING_PITCH_CAP - 1u)];
+      if (!e->row_pitch)
+         break;
+      if (e->dimension == dimension && e->format == format &&
           e->texture_layout == texture_layout && e->mip_w == mip_w &&
           e->mip_h == mip_h && e->mip_d == mip_d) {
          *out_row_pitch = e->row_pitch;
@@ -430,10 +446,18 @@ npt_device_record_staging_pitch(struct npt_device *dev,
 {
    if (!dev || !dimension || !row_pitch || !mip_w || !mip_h || !mip_d)
       return;
+   const uint32_t base =
+      staging_pitch_hash(dimension, format, texture_layout, mip_w, mip_h, mip_d);
    mtx_lock(&dev->staging_pitch_mutex);
-   for (uint32_t i = 0; i < 128u; i++) {
-      struct npt_staging_pitch_entry *e = &dev->staging_pitches[i];
-      if (e->row_pitch && e->dimension == dimension && e->format == format &&
+   uint32_t target_idx = (base + (dev->staging_pitch_next++ & 7u)) & (NPT_STAGING_PITCH_CAP - 1u);
+   for (uint32_t probe = 0; probe < 8u; probe++) {
+      const uint32_t idx = (base + probe) & (NPT_STAGING_PITCH_CAP - 1u);
+      struct npt_staging_pitch_entry *e = &dev->staging_pitches[idx];
+      if (!e->row_pitch) {
+         target_idx = idx;
+         break;
+      }
+      if (e->dimension == dimension && e->format == format &&
           e->texture_layout == texture_layout && e->mip_w == mip_w &&
           e->mip_h == mip_h && e->mip_d == mip_d) {
          e->row_pitch = row_pitch;
@@ -442,8 +466,7 @@ npt_device_record_staging_pitch(struct npt_device *dev,
          return;
       }
    }
-   const uint32_t idx = dev->staging_pitch_next++ & 127u;
-   dev->staging_pitches[idx] = (struct npt_staging_pitch_entry){
+   dev->staging_pitches[target_idx] = (struct npt_staging_pitch_entry){
       .dimension = dimension,
       .format = format,
       .texture_layout = texture_layout,

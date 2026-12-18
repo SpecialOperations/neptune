@@ -206,6 +206,39 @@ npt_dispatch_resource_update(struct npt_context *ctx,
 }
 
 static void
+npt_dispatch_inline_write_resource(struct npt_context *ctx,
+                                   struct npt_cs_decoder *dec,
+                                   UNUSED struct npt_cs_encoder *enc,
+                                   const struct npt_command_header *header)
+{
+   struct npt_cmd_inline_write_resource cmd;
+   cmd.header = *header;
+   npt_cs_decoder_read(dec, sizeof(cmd) - sizeof(cmd.header),
+                       &cmd.context_id,
+                       sizeof(cmd) - sizeof(cmd.header));
+   if (npt_cs_decoder_get_fatal(dec))
+      return;
+
+   const uint64_t payload_aligned =
+      ((uint64_t)cmd.byte_size + 7u) & ~(uint64_t)7u;
+   const void *data = npt_cs_decoder_get_blob_storage(dec, payload_aligned);
+   if (unlikely(!data)) {
+      npt_log("inline_write: %u-byte payload overruns command stream (%zu left)",
+              cmd.byte_size, (size_t)(dec->end - dec->cur));
+      npt_cs_decoder_set_fatal(dec);
+      return;
+   }
+   dec->cur += payload_aligned;
+
+   if (unlikely(cmd.byte_size == 0 || cmd.byte_size > NPT_INLINE_WRITE_MAX_BYTES))
+      return;
+
+   npt_resource_inline_write(ctx, dec, cmd.context_id, cmd.resource_id,
+                             cmd.subresource, cmd.byte_size, cmd.access_flags,
+                             data);
+}
+
+static void
 npt_dispatch_register_event(struct npt_context *ctx,
                             struct npt_cs_decoder *dec,
                             UNUSED struct npt_cs_encoder *enc,
@@ -237,10 +270,12 @@ npt_dispatch_gate_wait(struct npt_context *ctx,
     * registered object): the gate calls this pointer through fixed
     * ID3D12Fence vtable slots, so any other type would be an
     * out-of-contract indirect call inside the shared render server. */
-   void *fence = npt_context_lookup_object(ctx, dec, cmd.fence_id,
-                                           NPT_OBJECT_TYPE_ID3D12FENCE);
+   const bool is_d3d11 = (cmd.flags & NPT_GATE_WAIT_FLAG_D3D11) != 0;
+   const npt_object_type expected_type =
+      is_d3d11 ? NPT_OBJECT_TYPE_ID3D11FENCE : NPT_OBJECT_TYPE_ID3D12FENCE;
+   void *fence = npt_context_lookup_object(ctx, dec, cmd.fence_id, expected_type);
    bool ok = fence &&
-      npt_event_gate_wait(ctx, fence, cmd.value, cmd.ring_idx);
+      npt_event_gate_wait(ctx, fence, cmd.value, cmd.ring_idx, is_d3d11);
    if (!ok)
       npt_event_drain_parked_ring(ctx, cmd.ring_idx);
 
@@ -761,6 +796,9 @@ npt_dispatch_subgroup_resource(struct npt_context *ctx,
       return true;
    case NPT_TRANSPORT_RESOURCE_CREATE_HEAP_FROM_SHMEM:
       npt_dispatch_create_heap_from_shmem(ctx, dec, enc, header);
+      return true;
+   case NPT_TRANSPORT_RESOURCE_INLINE_WRITE:
+      npt_dispatch_inline_write_resource(ctx, dec, enc, header);
       return true;
    default:
       return false;

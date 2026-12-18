@@ -28,6 +28,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <inttypes.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -1428,6 +1429,11 @@ int vtest_resource_create_blob(UNUSED uint32_t length_dw)
 
    ret = virgl_renderer_resource_create_blob(&args);
    if (ret) {
+      fprintf(stderr,
+              "vtest: resource_create_blob failed: res_id=%u ctx=%u blob_mem=%u "
+              "blob_flags=0x%x blob_id=0x%" PRIx64 " size=%" PRIu64 " ret=%d errno=%d\n",
+              res->res_id, ctx->ctx_id, args.blob_mem, args.blob_flags,
+              args.blob_id, args.size, ret, errno);
       if (fd >= 0)
          close(fd);
       vtest_unref_resource(res);
@@ -1454,6 +1460,10 @@ int vtest_resource_create_blob(UNUSED uint32_t length_dw)
          fd = export_fd;
       } else if (args.blob_mem == VIRGL_RENDERER_BLOB_MEM_HOST3D) {
          /* HOST3D must always export successfully */
+         fprintf(stderr,
+                 "vtest: resource_export_blob failed: res_id=%u ctx=%u blob_id=0x%" PRIx64
+                 " fd_type=%u ret=%d errno=%d\n",
+                 res->res_id, ctx->ctx_id, args.blob_id, fd_type, ret, errno);
          if (!ret)
             close(export_fd);
          vtest_unref_resource(res);

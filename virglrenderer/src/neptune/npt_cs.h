@@ -213,6 +213,10 @@ struct npt_cs_decoder {
    struct npt_cs_decoder_temp_pool temp_pool;
 
    uint64_t lookup_gen;
+   bool cache_synced_in_cmd;
+   uint64_t last_self_id;
+   void *last_self_ptr;
+   uint32_t last_self_type;
    struct npt_cs_lookup_entry lookup_cache[NPT_CS_LOOKUP_CACHE_SIZE];
 
    struct npt_cs_decoder_saved_state saved_state;

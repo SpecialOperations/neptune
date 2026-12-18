@@ -153,12 +153,13 @@ npt_vtest_shmem_destroy(struct npt_renderer *r, struct npt_renderer_shmem *s)
 
 static int
 npt_vtest_create_host_blob(struct npt_renderer *r,
-                           uint64_t blob_id, uint64_t size)
+                           uint64_t blob_id, uint64_t size,
+                           uint32_t *out_res_id)
 {
    struct npt_vtest *v = (struct npt_vtest *)r;
 
    EnterCriticalSection(&v->sock_cs);
-   int fd;
+   int fd = -1;
    uint32_t res_id = npt_vtest_vcmd_resource_create_blob(
       &v->proto,
       VCMD_BLOB_TYPE_HOST3D,
@@ -166,16 +167,33 @@ npt_vtest_create_host_blob(struct npt_renderer *r,
       size,
       blob_id,
       &fd);
+   if (fd < 0 && res_id != 0)
+      npt_vtest_vcmd_resource_unref(&v->proto, res_id);
    npt_vtest_leave(v);
 
-   (void)res_id;
-
-   if (fd < 0)
+   if (fd < 0) {
+      if (out_res_id)
+         *out_res_id = 0;
       npt_log("create_host_blob: failed for blob_id=%llu", (unsigned long long)blob_id);
-   else
-      npt_debug("create_host_blob: blob_id=%llu -> fd %d", (unsigned long long)blob_id, fd);
+   } else {
+      if (out_res_id)
+         *out_res_id = res_id;
+      npt_debug("create_host_blob: blob_id=%llu res_id=%u -> fd %d",
+                (unsigned long long)blob_id, res_id, fd);
+   }
 
    return fd;
+}
+
+static void
+npt_vtest_destroy_host_blob(struct npt_renderer *r, uint32_t res_id)
+{
+   struct npt_vtest *v = (struct npt_vtest *)r;
+   if (!res_id)
+      return;
+   EnterCriticalSection(&v->sock_cs);
+   npt_vtest_vcmd_resource_unref(&v->proto, res_id);
+   npt_vtest_leave(v);
 }
 
 static bool
@@ -330,6 +348,7 @@ npt_renderer_create_vtest(void)
    /* The TCP recv already blocks end-to-end. */
    v->base.ops.submit_cmd_sync = npt_vtest_submit_cmd;
    v->base.ops.create_host_blob = npt_vtest_create_host_blob;
+   v->base.ops.destroy_host_blob = npt_vtest_destroy_host_blob;
    v->base.ops.submit_present_fence = npt_vtest_submit_present_fence;
    v->base.ops.check_alive = npt_vtest_check_alive;
    npt_wine_install_wsi_ops(&v->base.ops);

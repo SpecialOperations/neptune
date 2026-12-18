@@ -55,6 +55,7 @@ struct npt_event_pending_arm {
     * IUnknown reference released at retire. */
    void    *check_fence;
    uint64_t check_value;
+   bool     check_is_d3d11;
    struct list_head head;
 };
 
@@ -68,6 +69,7 @@ struct npt_event_paired {
    struct npt_event_proxy *release_proxy;
    void    *check_fence;    /* value-gated retirement (or NULL) */
    uint64_t check_value;
+   bool     check_is_d3d11;
 };
 
 /* A fence that outran its ARM_EVENT_FENCE (independent channels on the
@@ -110,19 +112,34 @@ int npt_event_pop_arm_or_park_fence(struct npt_context *ctx,
                                     uint32_t ring_idx, uint64_t fence_id,
                                     struct npt_event_paired *out);
 
-/* GATE_WAIT (D3D12 monitored-fence gates): arm SetEventOnCompletion
- * (fence, value) onto ring_idx's gate event and install a value-gated
- * pending arm.  Takes an IUnknown reference on fence for the sync
- * entry. */
+/* GATE_WAIT (monitored-fence gates): arm SetEventOnCompletion(fence,
+ * value) onto ring_idx's gate event and install a value-gated pending
+ * arm.  Takes an IUnknown reference on fence for the sync entry. */
 bool npt_event_gate_wait(struct npt_context *ctx, void *fence,
-                         uint64_t value, uint32_t ring_idx);
+                         uint64_t value, uint32_t ring_idx, bool is_d3d11);
 
-/* D3D12 bridge for GATE_WAIT, so npt_event and npt_queue stay free of
+/* D3D11/D3D12 bridge for GATE_WAIT, so npt_event and npt_queue stay free of
  * D3D COM types. */
 void npt_d3d12_gate_addref(void *fence);
 void npt_d3d12_gate_release(void *fence);
 bool npt_d3d12_gate_seoc(void *fence, uint64_t value, void *signal_handle);
 bool npt_d3d12_gate_reached(void *fence, uint64_t value);
+bool npt_d3d11_gate_seoc(void *fence, uint64_t value, void *signal_handle);
+bool npt_d3d11_gate_reached(void *fence, uint64_t value);
+
+static inline bool
+npt_gate_seoc(void *fence, bool is_d3d11, uint64_t value, void *signal_handle)
+{
+   return is_d3d11 ? npt_d3d11_gate_seoc(fence, value, signal_handle)
+                   : npt_d3d12_gate_seoc(fence, value, signal_handle);
+}
+
+static inline bool
+npt_gate_reached(void *fence, bool is_d3d11, uint64_t value)
+{
+   return is_d3d11 ? npt_d3d11_gate_reached(fence, value)
+                   : npt_d3d12_gate_reached(fence, value);
+}
 
 /* Context teardown: retire anything still parked. */
 void npt_event_drain_parked_fences(struct npt_context *ctx);

@@ -37,6 +37,7 @@ struct npt_queue_sync {
     * an IUnknown reference released at retirement. */
    void *check_fence;
    uint64_t check_value;
+   bool check_is_d3d11;
    /* Out-of-order wakeup observed: switch to short-period polling so a
     * fire consumed by an earlier gate on the same ring can't stall this
     * one for a full poll period. */

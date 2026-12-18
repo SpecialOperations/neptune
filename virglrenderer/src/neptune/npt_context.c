@@ -633,14 +633,13 @@ static bool npt_diag_was_missed(uint64_t id)
    return false;
 }
 
-static inline struct npt_cs_lookup_entry *
-npt_decoder_cache_slot_sync(struct npt_context *ctx,
-                            struct npt_cs_decoder *dec,
-                            uint64_t id)
+static inline void
+npt_decoder_sync_gen(struct npt_context *ctx, struct npt_cs_decoder *dec)
 {
    uint64_t gen =
       atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
    if (unlikely(dec->lookup_gen != gen)) {
+      dec->last_self_id = 0;
       uint64_t delta = gen - dec->lookup_gen;
       if (delta <= 8u) {
          for (uint64_t k = 0; k < delta; k++) {
@@ -660,6 +659,15 @@ npt_decoder_cache_slot_sync(struct npt_context *ctx,
       }
       dec->lookup_gen = gen;
    }
+}
+
+static inline struct npt_cs_lookup_entry *
+npt_decoder_cache_slot_sync(struct npt_context *ctx,
+                            struct npt_cs_decoder *dec,
+                            uint64_t id)
+{
+   if (unlikely(!dec->cache_synced_in_cmd))
+      npt_decoder_sync_gen(ctx, dec);
    return &dec->lookup_cache[npt_lookup_cache_slot(id)];
 }
 
@@ -923,12 +931,23 @@ npt_cs_handle_lookup(struct npt_dispatch_context *dispatch,
 {
    if (!id)
       return NULL;
+   struct npt_cs_decoder *dec = dispatch->decoder;
+   if (likely(dec && id == dec->last_self_id &&
+              npt_object_type_is_compatible((npt_object_type)dec->last_self_type, type)))
+      return dec->last_self_ptr;
+
    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
    bool miss = false;
-   void *obj = npt_context_lookup_object_impl(ctx, dispatch->decoder, id,
-                                              type, &miss);
+   void *obj = npt_context_lookup_object_impl(ctx, dec, id, type, &miss);
    if (miss)
-      npt_cs_decoder_note_handle_miss(dispatch->decoder);
+      npt_cs_decoder_note_handle_miss(dec);
+   else if (obj && dec &&
+            (!dec->last_self_id ||
+             npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT))) {
+      dec->last_self_id = id;
+      dec->last_self_ptr = obj;
+      dec->last_self_type = (uint32_t)dec->lookup_cache[npt_lookup_cache_slot(id)].type;
+   }
    return obj;
 }
 
@@ -1246,6 +1265,10 @@ npt_context_get_wait_ring_seqno(struct npt_context *ctx,
                                 uint64_t ring_id,
                                 uint32_t *out_seqno)
 {
+   if (likely(atomic_load_explicit(&ctx->wait_ring.id,
+                                   memory_order_acquire) != ring_id))
+      return false;
+
    bool wait_ring = false;
    mtx_lock(&ctx->wait_ring.mutex);
    if (ctx->wait_ring.id == ring_id) {
@@ -1462,6 +1485,13 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
    if (npt_cs_decoder_get_fatal(dec))
       return false;
 
+   /* Sync object_gen once per command so multi-handle commands (e.g.
+    * SetShaderResources) avoid repeated atomic_load(object_gen), while nested
+    * EXECUTE_COMMAND_STREAM commands still re-sync per inner command. */
+   const bool prev_synced = dec->cache_synced_in_cmd;
+   npt_decoder_sync_gen(ctx, dec);
+   dec->cache_synced_in_cmd = true;
+
    const uint32_t group = (peek.cmd_type >> 24) & 0xFFu;
 
    if (group == 0) {
@@ -1470,6 +1500,7 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
          npt_log("unhandled transport command: cmd_type=0x%08x",
                  peek.cmd_type);
          npt_cs_decoder_set_fatal(dec);
+         dec->cache_synced_in_cmd = prev_synced;
          return false;
       }
       /* A matched transport handler may still set fatal; the common
@@ -1482,6 +1513,7 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
       npt_event_unpin_dispatched(ctx);
    }
 
+   dec->cache_synced_in_cmd = prev_synced;
    return !npt_cs_decoder_get_fatal(dec);
 }
 
@@ -1712,8 +1744,11 @@ npt_context_create_resource(struct npt_context *ctx,
          _mesa_hash_table_remove(ctx->pending_blob_table, entry);
       mtx_unlock(&ctx->pending_blob_mutex);
 
-      if (!pb)
+      if (!pb) {
+         npt_log("create_resource: missing pending blob_id=0x%" PRIx64
+                 " res_id=%u", blob_id, res_id);
          return false;
+      }
 
       /* Record the binding in the resource table too, so a same-
        * context SHARED_OPEN_RES on this res_id resolves without an

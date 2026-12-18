@@ -785,6 +785,56 @@ npt_resource_unmap_batch(struct npt_context *ctx,
    return NPT_S_OK;
 }
 
+HRESULT
+npt_resource_inline_write(struct npt_context *ctx,
+                          struct npt_cs_decoder *dec,
+                          uint64_t context_id, uint64_t resource_id,
+                          uint32_t subresource, uint32_t byte_size,
+                          uint32_t access_flags, const void *data)
+{
+   if (!context_id || !resource_id || !data || !byte_size ||
+       byte_size > NPT_INLINE_WRITE_MAX_BYTES)
+      return NPT_E_INVALIDARG;
+
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
+   if (!resource)
+      return NPT_E_FAIL;
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "inline_write_resource"))
+      return NPT_E_INVALIDARG;
+
+   void *imm_ctx = npt_context_lookup_object_cached(
+      ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+   if (!imm_ctx)
+      return NPT_E_FAIL;
+
+   D3D11_MAP d3d11_map_type = npt_access_flags_to_d3d11_map(
+      access_flags ? access_flags : (NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_DISCARD));
+
+   PFN_ID3D11DeviceContext_Map map_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Map, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Map);
+   PFN_ID3D11DeviceContext_Unmap unmap_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Unmap, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Unmap);
+
+   D3D11_MAPPED_SUBRESOURCE mapped;
+   memset(&mapped, 0, sizeof(mapped));
+   HRESULT hr = map_fn(imm_ctx, resource, subresource, d3d11_map_type, 0, &mapped);
+   if (NPT_FAILED(hr)) {
+      npt_log("inline_write: Map failed 0x%08x", hr);
+      return NPT_E_FAIL;
+   }
+
+   if (mapped.pData)
+      memcpy(mapped.pData, data, byte_size);
+
+   unmap_fn(imm_ctx, resource, subresource);
+   return NPT_S_OK;
+}
+
 static uint64_t
 npt_staging_now_ns(void)
 {
@@ -870,6 +920,18 @@ npt_staging_pool_fini(struct npt_context *ctx)
    ctx->staging_pool.inited = false;
 }
 
+static inline void
+npt_staging_pool_remove_at(struct npt_context *ctx, uint32_t idx)
+{
+   ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[idx].est_bytes;
+   const uint32_t tail = --ctx->staging_pool.count;
+   if (idx < tail) {
+      memmove(&ctx->staging_pool.entries[idx],
+              &ctx->staging_pool.entries[idx + 1u],
+              (size_t)(tail - idx) * sizeof(ctx->staging_pool.entries[0]));
+   }
+}
+
 void *
 npt_staging_pool_acquire(struct npt_context *ctx, void *device,
                          uint32_t width, uint32_t height,
@@ -887,7 +949,9 @@ npt_staging_pool_acquire(struct npt_context *ctx, void *device,
    void *found = NULL;
 
    mtx_lock(&ctx->staging_pool.mutex);
-   for (uint32_t i = ctx->staging_pool.count; i-- > 0;) {
+   /* Pop oldest matching entry (FIFO) so in-flight GPU work referencing
+    * recently recycled textures drains before reuse. */
+   for (uint32_t i = 0; i < ctx->staging_pool.count; i++) {
       if (ctx->staging_pool.entries[i].device_unk == dev_unk &&
           ctx->staging_pool.entries[i].width == width &&
           ctx->staging_pool.entries[i].height == height &&
@@ -896,9 +960,7 @@ npt_staging_pool_acquire(struct npt_context *ctx, void *device,
           ctx->staging_pool.entries[i].format == (uint32_t)format &&
           ctx->staging_pool.entries[i].cpu_access_flags == cpu_access_flags) {
          found = ctx->staging_pool.entries[i].tex;
-         ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[i].est_bytes;
-         ctx->staging_pool.entries[i] =
-            ctx->staging_pool.entries[--ctx->staging_pool.count];
+         npt_staging_pool_remove_at(ctx, i);
          atomic_store_explicit(&ctx->staging_pool.count_atomic,
                                ctx->staging_pool.count, memory_order_relaxed);
          break;
@@ -961,10 +1023,14 @@ npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id,
       return false;
    }
 
+   /* Pool only CPU_ACCESS_WRITE-only staging textures; CPU_ACCESS_READ
+    * readbacks often stay referenced by in-flight GPU DMA or transient pools. */
    if (desc.Usage != D3D11_USAGE_STAGING || desc.BindFlags != 0 ||
        desc.MiscFlags != 0 || desc.SampleDesc.Count > 1u ||
        desc.SampleDesc.Quality != 0 || !desc.Width || !desc.Height ||
-       !desc.MipLevels || !desc.ArraySize)
+       !desc.MipLevels || !desc.ArraySize ||
+       (desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ) != 0 ||
+       (desc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) == 0)
       return false;
 
    const uint64_t est = npt_staging_est_bytes(
@@ -1014,9 +1080,7 @@ npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id,
             oldest = i;
       }
       evict[evict_count++] = ctx->staging_pool.entries[oldest].tex;
-      ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[oldest].est_bytes;
-      ctx->staging_pool.entries[oldest] =
-         ctx->staging_pool.entries[--ctx->staging_pool.count];
+      npt_staging_pool_remove_at(ctx, oldest);
    }
    uint32_t idx = ctx->staging_pool.count++;
    ctx->staging_pool.entries[idx].device_unk = dev_unk;
@@ -1054,9 +1118,7 @@ npt_staging_pool_flush_device(struct npt_context *ctx, void *device)
    for (uint32_t i = 0; i < ctx->staging_pool.count;) {
       if (ctx->staging_pool.entries[i].device_unk == dev_unk) {
          evict[evict_count++] = ctx->staging_pool.entries[i].tex;
-         ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[i].est_bytes;
-         ctx->staging_pool.entries[i] =
-            ctx->staging_pool.entries[--ctx->staging_pool.count];
+         npt_staging_pool_remove_at(ctx, i);
       } else {
          i++;
       }
@@ -1084,9 +1146,7 @@ npt_staging_pool_gc(struct npt_context *ctx, uint64_t now_ns)
       if (now_ns >= ctx->staging_pool.entries[i].last_used_ns &&
           now_ns - ctx->staging_pool.entries[i].last_used_ns >= NPT_STAGING_POOL_IDLE_NS) {
          evict[evict_count++] = ctx->staging_pool.entries[i].tex;
-         ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[i].est_bytes;
-         ctx->staging_pool.entries[i] =
-            ctx->staging_pool.entries[--ctx->staging_pool.count];
+         npt_staging_pool_remove_at(ctx, i);
       } else {
          i++;
       }

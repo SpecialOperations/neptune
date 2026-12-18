@@ -130,16 +130,38 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
             continue;
 
          render_log("failed to receive message: %s", strerror(errno));
+         if (msg->msg_control && _msg_controllen) {
+            struct msghdr cmsg_hdr = {
+               .msg_control = msg->msg_control,
+               .msg_controllen = _msg_controllen,
+            };
+            int fd_count;
+            const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
+            for (int i = 0; i < fd_count; i++)
+               close(fds[i]);
+         }
          return false;
       }
       if (unlikely(s == 0)) {
          /* Peer closed the socket. */
          render_log("socket disconnected");
+         if (msg->msg_control && _msg_controllen) {
+            struct msghdr cmsg_hdr = {
+               .msg_control = msg->msg_control,
+               .msg_controllen = _msg_controllen,
+            };
+            int fd_count;
+            const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
+            for (int i = 0; i < fd_count; i++)
+               close(fds[i]);
+         }
          return false;
       }
 
       if (state == SOCKET_STATE_FIRST_MSG) {
          _msg_controllen = _msg.msg_controllen;
+         _msg.msg_control = NULL;
+         _msg.msg_controllen = 0;
          state = SOCKET_STATE_HEADER;
       } else {
          /* retain the cmsg from first message */
@@ -149,10 +171,16 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
       if (unlikely(_msg.msg_flags & MSG_CTRUNC)) {
          render_log("failed to receive message: truncated");
 
-         int fd_count;
-         const int *fds = get_received_fds(&_msg, &fd_count);
-         for (int i = 0; i < fd_count; i++)
-            close(fds[i]);
+         if (msg->msg_control && _msg_controllen) {
+            struct msghdr cmsg_hdr = {
+               .msg_control = msg->msg_control,
+               .msg_controllen = _msg_controllen,
+            };
+            int fd_count;
+            const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
+            for (int i = 0; i < fd_count; i++)
+               close(fds[i]);
+         }
 
          return false;
       }
@@ -173,10 +201,13 @@ render_socket_recvmsg(struct render_socket *socket, struct msghdr *msg, size_t *
                       (size_t)payload_len > msg->msg_iov[0].iov_len)) {
             render_log("failed to receive message: invalid length %u (max %zu)",
                        payload_len, msg->msg_iov[0].iov_len);
-            if (_msg.msg_control && _msg_controllen) {
-               _msg.msg_controllen = _msg_controllen;
+            if (msg->msg_control && _msg_controllen) {
+               struct msghdr cmsg_hdr = {
+                  .msg_control = msg->msg_control,
+                  .msg_controllen = _msg_controllen,
+               };
                int fd_count;
-               const int *fds = get_received_fds(&_msg, &fd_count);
+               const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
                for (int i = 0; i < fd_count; i++)
                   close(fds[i]);
             }

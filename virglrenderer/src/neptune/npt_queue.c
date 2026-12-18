@@ -102,6 +102,7 @@ npt_queue_alloc_sync(uint32_t ring_idx,
    sync->release_proxy = paired->release_proxy;
    sync->check_fence = paired->check_fence;
    sync->check_value = paired->check_value;
+   sync->check_is_d3d11 = paired->check_is_d3d11;
    sync->fast_poll = false;
    sync->fd_dead = false;
    sync->deadline_ns = npt_profile_now_ns() +
@@ -426,7 +427,8 @@ npt_queue_reactor_thread(void *arg)
          for (unsigned i = 0; i < n_gate; i++) {
             struct npt_queue_sync *sync = gate_checks[i].sync;
             gate_reached[i] =
-               npt_d3d12_gate_reached(sync->check_fence, sync->check_value);
+               npt_gate_reached(sync->check_fence, sync->check_is_d3d11,
+                                sync->check_value);
          }
 
          now = npt_profile_now_ns();
@@ -555,7 +557,8 @@ npt_queue_reactor_thread(void *arg)
             mtx_unlock(&reactor->mutex);
             const bool drained = npt_queue_drain_wakeups(sync->sync_fd);
             const bool reached =
-               npt_d3d12_gate_reached(sync->check_fence, sync->check_value);
+               npt_gate_reached(sync->check_fence, sync->check_is_d3d11,
+                                sync->check_value);
 
             const uint64_t check_now = npt_profile_now_ns();
             mtx_lock(&reactor->mutex);
@@ -960,7 +963,8 @@ npt_queue_thread(void *arg)
           * Check it before waiting, since this gate's fire may already
           * have been consumed and polling first would then wait out a
           * full period while the value sits complete. */
-         if (npt_d3d12_gate_reached(sync->check_fence, sync->check_value)) {
+         if (npt_gate_reached(sync->check_fence, sync->check_is_d3d11,
+                              sync->check_value)) {
             npt_queue_drain_wakeups(sync->sync_fd);
             mtx_lock(&queue->sync_thread.mutex);
             goto retire;
@@ -972,8 +976,8 @@ npt_queue_thread(void *arg)
 
          bool stale = false;
          if (rc > 0 && npt_queue_drain_wakeups(sync->sync_fd)) {
-            stale = !npt_d3d12_gate_reached(sync->check_fence,
-                                            sync->check_value);
+            stale = !npt_gate_reached(sync->check_fence, sync->check_is_d3d11,
+                                      sync->check_value);
          }
 
          mtx_lock(&queue->sync_thread.mutex);
