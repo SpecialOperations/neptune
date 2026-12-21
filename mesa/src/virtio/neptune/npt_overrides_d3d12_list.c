@@ -308,6 +308,13 @@ struct npt_d3d12_list_aux {
    void **bundles;
    uint32_t bundle_count;
    uint32_t bundle_cap;
+   /* Obelisk: the list's D3D12_COMMAND_LIST_TYPE, which never changes,
+    * or -1 until known: set by CreateCommandList and CreateCommandList1,
+    * else by the first GetType that asks the host.  GetType then answers
+    * in the guest: a host round trip waits for everything queued before
+    * it on the caller's ring (ELDEN RING NIGHTREIGN: about 16,000 calls
+    * a second at 29 us each, 2026-11-29). */
+   _Atomic int list_type;
 };
 
 static void npt_d3d12_list_aux_destroy(void *aux_raw);
@@ -325,6 +332,7 @@ npt_d3d12_list_aux_init(struct npt_com_base *com,
    aux->bundles = NULL;
    aux->bundle_count = 0;
    aux->bundle_cap = 0;
+   atomic_store_explicit(&aux->list_type, -1, memory_order_relaxed);
    com->aux_destroy = npt_d3d12_list_aux_destroy;
    /* D3D12 lists record single-threaded but may legally migrate threads
     * between calls; order their wire traffic across rings (npt_object.h
@@ -475,8 +483,11 @@ dev12_CreateCommandList_override(void *self, UINT nodeMask,
     * creates the list closed; its allocator arrives with Reset.) */
    if (NPT_SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
       struct npt_d3d12_list_aux *laux = list12_aux(*ppCommandList);
-      if (laux)
+      if (laux) {
          laux->allocator = pCommandAllocator;
+         atomic_store_explicit(&laux->list_type, (int)type,
+                               memory_order_relaxed);
+      }
    }
    return hr;
 }
@@ -493,8 +504,32 @@ dev12_CreateCommandList1_override(void *self, UINT nodeMask,
          *ppCommandList = NULL;
       return NPT_E_NOINTERFACE;
    }
-   return npt_id3d12device4_default_CreateCommandList1(
+   HRESULT hr = npt_id3d12device4_default_CreateCommandList1(
       self, nodeMask, type, flags, iid, ppCommandList);
+   if (NPT_SUCCEEDED(hr) && ppCommandList && *ppCommandList) {
+      struct npt_d3d12_list_aux *laux = list12_aux(*ppCommandList);
+      if (laux)
+         atomic_store_explicit(&laux->list_type, (int)type,
+                               memory_order_relaxed);
+   }
+   return hr;
+}
+
+static D3D12_COMMAND_LIST_TYPE NPT_STDMETHODCALLTYPE
+list12_GetType_override(void *self)
+{
+   struct npt_d3d12_list_aux *aux = list12_aux(self);
+   if (aux) {
+      const int known =
+         atomic_load_explicit(&aux->list_type, memory_order_relaxed);
+      if (known >= 0)
+         return (D3D12_COMMAND_LIST_TYPE)known;
+   }
+   const D3D12_COMMAND_LIST_TYPE type =
+      npt_id3d12commandlist_default_GetType(self);
+   if (aux)
+      atomic_store_explicit(&aux->list_type, (int)type, memory_order_relaxed);
+   return type;
 }
 
 static HRESULT NPT_STDMETHODCALLTYPE
@@ -594,6 +629,7 @@ npt_overrides_d3d12_list_init(void)
 {
    NPT_REGISTER_OVERRIDE_D3D12_LIST_ALL(Close, list12_Close_override);
    NPT_REGISTER_OVERRIDE_D3D12_LIST_ALL(Reset, list12_Reset_override);
+   NPT_REGISTER_OVERRIDE_D3D12_LIST_ALL(GetType, list12_GetType_override);
    NPT_REGISTER_OVERRIDE_D3D12_LIST_ALL(ExecuteBundle,
                                         list12_ExecuteBundle_override);
    NPT_REGISTER_OVERRIDE_D3D12_LIST1_UP(AtomicCopyBufferUINT,

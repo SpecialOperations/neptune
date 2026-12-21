@@ -16,9 +16,11 @@
 #include "npt_common.h"
 #include "npt_cs.h"
 
+#include "util/u_atomic.h"
+
 #define NPT_PROFILE_NUM_SLOTS 1024u
 
-/* Producer holds ring->lock on submit. */
+/* With the profiler on, the producer holds ring->lock on submit. */
 struct npt_profile_ring {
    uint64_t submits;
    uint64_t submits_async;
@@ -220,11 +222,12 @@ npt_profile_record_reply_ns(uint32_t cmd_type, uint64_t reply_ns)
    }
 }
 
+/* Atomic: lock-free submissions count these on any thread. */
 static inline void
 npt_profile_record_notify(struct npt_profile_ring *p)
 {
    if (npt_profile.enabled)
-      p->notifies++;
+      p_atomic_inc(&p->notifies);
 }
 
 static inline void
@@ -232,8 +235,8 @@ npt_profile_record_full_wait(struct npt_profile_ring *p, uint32_t iters)
 {
    if (!npt_profile.enabled)
       return;
-   p->full_waits++;
-   p->space_wait_iters += iters;
+   p_atomic_inc(&p->full_waits);
+   p_atomic_add(&p->space_wait_iters, iters);
 }
 
 static inline void

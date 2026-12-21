@@ -66,7 +66,7 @@ struct npt_cmd_set_reply_stream {
 
 /* Byte offset within the ring shmem blob where the host monitor
  * stamps a monotonic 64-bit heartbeat counter when buffer_offset >= 256. */
-#define NPT_RING_HEARTBEAT_OFFSET 192u
+#define NPT_RING_HEARTBEAT_OFFSET 320u
 
 struct npt_cmd_create_ring {
    struct npt_command_header header;

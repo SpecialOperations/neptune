@@ -12,7 +12,7 @@
 /* Per-thread recording ring.  16 KiB was enough for D3D11, but D3D12
  * command-list recording writes far more per draw (root descriptor
  * tables, PSO/state, indirect args) and profiling shows recording
- * threads spending a third of their driver time in npt_ring_wait_space,
+ * threads spending a third of their driver time waiting for ring space,
  * blocked on the host draining this ring.  Bigger rings only absorb
  * bursts -- the host drain rate is the steady-state limit. */
 #define NPT_TLS_RING_BUFFER_SIZE_DEFAULT (256u * 1024u)

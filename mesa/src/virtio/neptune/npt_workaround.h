@@ -26,12 +26,6 @@
 #define NPT_WA_LINEARIZE_NOPERSPECTIVE_PS_INPUT  (1u << 2)  /* dcl_input_ps noperspective -> linear */
 #define NPT_WA_SYNTHESIZE_IO_SIGNATURE_FROM_SHDR (1u << 3)  /* empty GS ISGN/OSGN from SHDR DCLs */
 
-/* Fixed byte offset within every ring blob's header (head@0, tail@64,
- * status@128, buffer@192) at which the host writes the workaround-flags word.
- * Lands in the free 132..192 gap, 4-aligned and disjoint from the other
- * host-owned words. */
-#define NPT_RING_WORKAROUND_OFFSET 160u
-
 /* The host workaround flags (NPT_WA_* bits, without NPT_WA_FLAGS_PRESENT) that
  * the host reported for this device's backend. Read once from the primary ring
  * blob and cached; returns 0 before the host has written the word or when no
