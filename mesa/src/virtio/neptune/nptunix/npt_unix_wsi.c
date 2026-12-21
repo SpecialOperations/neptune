@@ -190,8 +190,18 @@ NTSTATUS npt_do_wsi_init(void *args)
          w->images[i].pixmap = 0;
          continue;
       }
-      fprintf(stderr, "neptune unixlib wsi: pixmap 0x%x for image %u (%ux%u)\n",
-              w->images[i].pixmap, i, p->width, p->height);
+      {
+         static int wsd_log = -1;
+         if (wsd_log < 0) {
+            const char *wl = getenv("NPT_WSD_LOG");
+            const char *nd = getenv("NPT_DEBUG");
+            wsd_log = ((wl && wl[0] && wl[0] != '0') ||
+                       (nd && strstr(nd, "present_timing"))) ? 1 : 0;
+         }
+         if (wsd_log)
+            fprintf(stderr, "neptune unixlib wsi: pixmap 0x%x for image %u (%ux%u)\n",
+                    w->images[i].pixmap, i, p->width, p->height);
+      }
 
 #ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
       if (w->dri3_has_explicit_sync) {
@@ -368,6 +378,46 @@ NTSTATUS npt_do_wsi_present(void *args)
    xcb_flush(w->conn);
 
    p->result = 0;
+   return STATUS_SUCCESS;
+}
+
+NTSTATUS npt_do_wsi_present2(void *args)
+{
+   struct npt_unix_wsi_present2_params *p2 = args;
+   struct npt_unix_wsi *w = wsi_from_handle(p2->wsi);
+   p2->result = -1;
+   p2->wait_fence_consumed = 0;
+   if (!w || p2->image_index >= w->num_images)
+      return STATUS_SUCCESS;
+
+   /* Only skip CPU poll(wait_fence_fd) when a real GPU sync event is present;
+    * without wait_event_id there is no GPU-side ordering guarantee yet. */
+   if ((p2->flags & NPT_WSI_PRESENT2_GPU_SYNC) && p2->wait_event_id != 0 &&
+       p2->wait_fence_fd >= 0) {
+#ifdef NPT_HAVE_XCB_DRI3_SYNCOBJ
+      if (!w->dri3_has_explicit_sync) {
+         close(p2->wait_fence_fd);
+         p2->wait_fence_fd = -1;
+         p2->wait_fence_consumed = 1;
+      }
+#else
+      close(p2->wait_fence_fd);
+      p2->wait_fence_fd = -1;
+      p2->wait_fence_consumed = 1;
+#endif
+   }
+
+   struct npt_unix_wsi_present_params p1 = {
+      .wsi = p2->wsi,
+      .image_index = p2->image_index,
+      .result = -1,
+      .wait_fence_fd = p2->wait_fence_fd,
+      .wait_fence_consumed = 0,
+      .sync_interval = p2->sync_interval,
+   };
+   npt_do_wsi_present(&p1);
+   p2->result = p1.result;
+   p2->wait_fence_consumed |= p1.wait_fence_consumed;
    return STATUS_SUCCESS;
 }
 

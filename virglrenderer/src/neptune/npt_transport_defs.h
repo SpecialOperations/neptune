@@ -73,7 +73,12 @@ struct npt_cmd_set_reply_stream {
  * clears and re-checks to detect a wedged host. */
 #define NPT_RING_STATUS_IDLE_BIT  (1u << 0)
 #define NPT_RING_STATUS_FATAL_BIT (1u << 1)
-#define NPT_RING_STATUS_ALIVE_BIT (1u << 2)
+#define NPT_RING_STATUS_ALIVE_BIT       (1u << 2)
+#define NPT_RING_STATUS_SHARED_WAKE_BIT (1u << 3)
+
+/* Byte offset within the ring shmem blob where the host monitor
+ * stamps a monotonic 64-bit heartbeat counter when buffer_offset >= 256. */
+#define NPT_RING_HEARTBEAT_OFFSET 192u
 
 struct npt_cmd_create_ring {
    struct npt_command_header header;
@@ -214,6 +219,7 @@ struct npt_cmd_com_query_version_reply {
 #define NPT_TRANSPORT_RESOURCE_UNMAP                 2u
 #define NPT_TRANSPORT_RESOURCE_EXECUTE_CMD_STREAM    3u
 #define NPT_TRANSPORT_RESOURCE_CREATE_HEAP_FROM_SHMEM 4u
+#define NPT_TRANSPORT_RESOURCE_INLINE_WRITE          5u
 
 /* UpdateSubresource(1) wire path; also serves D3D11_SUBRESOURCE_DATA
  * pSysMem.  D3D12 WriteToSubresource has identical shape (same box
@@ -262,6 +268,8 @@ struct npt_cmd_resource_update {
 #define NPT_MAP_ACCESS_NO_OVERWRITE  0x8u
 #define NPT_MAP_ACCESS_PERSISTENT    0x10u /* D3D12: persistent map */
 #define NPT_MAP_ACCESS_NO_GPU_SYNC   0x20u /* D3D12 */
+#define NPT_MAP_ACCESS_SKIP_READBACK (1u << 16)
+#define NPT_MAP_ACCESS_TEXTURE_PITCH (1u << 17)
 
 /* Synchronous: the host Map can block on GPU sync; the guest
  * spin-waits on the ring head for the reply.
@@ -328,6 +336,21 @@ struct npt_cmd_unmap_resource {
    uint32_t access_flags;
    /* Byte offset within shmem_res_id; single-region callers leave 0. */
    uint32_t shmem_offset;
+};
+
+/* Inline write for small dynamic WRITE_DISCARD buffers (<= 48 KiB):
+ * embeds payload directly in the ring stream instead of map_pool shmem. */
+#define NPT_INLINE_WRITE_MAX_BYTES 49152u
+
+struct npt_cmd_inline_write_resource {
+   struct npt_command_header header;
+   uint64_t context_id;
+   uint64_t resource_id;
+   uint32_t subresource;
+   uint32_t byte_size;
+   uint32_t access_flags;
+   uint32_t pad;
+   /* followed by `byte_size` bytes of payload, 8-byte aligned */
 };
 
 struct npt_cmd_unmap_resource_reply {
@@ -508,12 +531,13 @@ struct npt_cmd_release_event {
  * outlive any one arm, so correctness comes from the value check and
  * never from which event fired -- which also makes another gate's fire
  * landing here harmless. */
+#define NPT_GATE_WAIT_FLAG_D3D11 (1u << 0)
 struct npt_cmd_gate_wait {
    struct npt_command_header header;
    uint64_t fence_id; /* npt object id of the (drain) fence */
    uint64_t value;
    uint32_t ring_idx;
-   uint32_t pad;
+   uint32_t flags;
 };
 
 struct npt_cmd_gate_wait_reply {

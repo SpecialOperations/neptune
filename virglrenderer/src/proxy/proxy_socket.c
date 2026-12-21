@@ -149,7 +149,7 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
       .msg_control = msg->msg_control,
       .msg_controllen = msg->msg_controllen,
    };
-   socklen_t _msg_controllen;
+   socklen_t _msg_controllen = 0;
 
    assert(msg->msg_iovlen == 1);
 
@@ -160,15 +160,37 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
             continue;
 
          proxy_log("failed to receive message: %s", strerror(errno));
+         if (msg->msg_control && _msg_controllen) {
+            struct msghdr cmsg_hdr = {
+               .msg_control = msg->msg_control,
+               .msg_controllen = _msg_controllen,
+            };
+            int fd_count;
+            const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
+            for (int i = 0; i < fd_count; i++)
+               close(fds[i]);
+         }
          return false;
       }
       if (unlikely(s == 0)) {
          proxy_log("socket disconnected");
+         if (msg->msg_control && _msg_controllen) {
+            struct msghdr cmsg_hdr = {
+               .msg_control = msg->msg_control,
+               .msg_controllen = _msg_controllen,
+            };
+            int fd_count;
+            const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
+            for (int i = 0; i < fd_count; i++)
+               close(fds[i]);
+         }
          return false;
       }
 
       if (state == SOCKET_STATE_FIRST_MSG) {
          _msg_controllen = _msg.msg_controllen;
+         _msg.msg_control = NULL;
+         _msg.msg_controllen = 0;
          state = SOCKET_STATE_HEADER;
       } else {
          /* retain the cmsg from first message */
@@ -178,10 +200,16 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
       if (unlikely(_msg.msg_flags & MSG_CTRUNC)) {
          proxy_log("failed to receive message: truncated");
 
-         int fd_count;
-         const int *fds = get_received_fds(&_msg, &fd_count);
-         for (int i = 0; i < fd_count; i++)
-            close(fds[i]);
+         if (msg->msg_control && _msg_controllen) {
+            struct msghdr cmsg_hdr = {
+               .msg_control = msg->msg_control,
+               .msg_controllen = _msg_controllen,
+            };
+            int fd_count;
+            const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
+            for (int i = 0; i < fd_count; i++)
+               close(fds[i]);
+         }
 
          return false;
       }
@@ -193,9 +221,26 @@ proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
       }
 
       if (!want && state == SOCKET_STATE_HEADER) {
-         want = ntohl(hdr.length);
+         const uint32_t payload_len = ntohl(hdr.length);
+         if (unlikely(payload_len == 0 ||
+                      (size_t)payload_len > msg->msg_iov[0].iov_len)) {
+            proxy_log("failed to receive message: invalid length %u (max %zu)",
+                      payload_len, msg->msg_iov[0].iov_len);
+            if (msg->msg_control && _msg_controllen) {
+               struct msghdr cmsg_hdr = {
+                  .msg_control = msg->msg_control,
+                  .msg_controllen = _msg_controllen,
+               };
+               int fd_count;
+               const int *fds = get_received_fds(&cmsg_hdr, &fd_count);
+               for (int i = 0; i < fd_count; i++)
+                  close(fds[i]);
+            }
+            return false;
+         }
+         want = (ssize_t)payload_len;
          _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
-         _msg.msg_iov[0].iov_len = want;
+         _msg.msg_iov[0].iov_len = (size_t)payload_len;
          state = SOCKET_STATE_DATA;
       } else if (!want && state == SOCKET_STATE_DATA) {
          msg->msg_controllen = _msg_controllen;
@@ -300,23 +345,25 @@ static bool
 proxy_socket_sendmsg(struct proxy_socket *socket, const struct msghdr *msg)
 {
 #ifdef __APPLE__
-   enum socket_state state = SOCKET_STATE_FIRST_MSG;
+   assert(msg->msg_iovlen == 1);
+
    struct render_context_socket_header hdr = {
       .length = htonl(msg->msg_iov[0].iov_len),
    };
-   ssize_t want = sizeof(hdr);
+   struct iovec iov[2] = {
+      {
+         .iov_base = &hdr,
+         .iov_len = sizeof(hdr),
+      },
+      msg->msg_iov[0],
+   };
    struct msghdr _msg = {
-      .msg_iov =
-         &(struct iovec){
-            .iov_base = &hdr,
-            .iov_len = want,
-         },
-      .msg_iovlen = 1,
+      .msg_iov = iov,
+      .msg_iovlen = 2,
       .msg_control = msg->msg_control,
       .msg_controllen = msg->msg_controllen,
    };
-
-   assert(msg->msg_iovlen == 1);
+   size_t left = sizeof(hdr) + msg->msg_iov[0].iov_len;
 
    do {
       const ssize_t s = sendmsg(socket->fd, &_msg, MSG_NOSIGNAL);
@@ -332,25 +379,24 @@ proxy_socket_sendmsg(struct proxy_socket *socket, const struct msghdr *msg)
          return false;
       }
 
-      if (state == SOCKET_STATE_FIRST_MSG) {
-         _msg.msg_controllen = 0;
-         _msg.msg_control = NULL;
-         state = SOCKET_STATE_HEADER;
-      }
+      /* Ancillary data (SCM_RIGHTS) is transmitted on the first positive write. */
+      _msg.msg_controllen = 0;
+      _msg.msg_control = NULL;
 
-      if (s <= want) {
-         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
-         _msg.msg_iov[0].iov_len -= s;
-         want -= s;
-      }
-
-      if (!want && state == SOCKET_STATE_HEADER) {
-         want = ntohl(hdr.length);
-         _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
-         _msg.msg_iov[0].iov_len = want;
-         state = SOCKET_STATE_DATA;
-      } else if (!want && state == SOCKET_STATE_DATA) {
+      size_t sent = (size_t)s;
+      assert(sent <= left);
+      left -= sent;
+      if (!left)
          return true;
+
+      while (_msg.msg_iovlen > 0 && sent >= _msg.msg_iov[0].iov_len) {
+         sent -= _msg.msg_iov[0].iov_len;
+         _msg.msg_iov++;
+         _msg.msg_iovlen--;
+      }
+      if (_msg.msg_iovlen > 0 && sent > 0) {
+         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + sent;
+         _msg.msg_iov[0].iov_len -= sent;
       }
    } while (true);
 #else

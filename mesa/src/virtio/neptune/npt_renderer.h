@@ -131,9 +131,13 @@ struct npt_renderer_ops {
    bool (*submit_cmd_sync)(struct npt_renderer *renderer,
                            const void *data, size_t size);
 
-   /* Returns dmabuf FD or -1.  Used to import host-created resources. */
+   /* Returns dmabuf FD or -1.  Used to import host-created resources.
+    * When out_res_id is non-NULL, receives the host resource ID (0 if none)
+    * so the caller can pass it to destroy_host_blob on teardown. */
    int (*create_host_blob)(struct npt_renderer *renderer,
-                           uint64_t blob_id, uint64_t size);
+                           uint64_t blob_id, uint64_t size,
+                           uint32_t *out_res_id);
+   void (*destroy_host_blob)(struct npt_renderer *renderer, uint32_t res_id);
 
    /* Attach an existing VM-global virtio resource (a shared texture's
     * blob, created by another process/device) to THIS TRANSPORT
@@ -176,6 +180,10 @@ struct npt_renderer_ops {
                        uint32_t image_index,
                        int wait_fence_fd,
                        uint32_t sync_interval);
+
+   void (*wsi_present2)(struct npt_renderer *renderer,
+                        const struct npt_unix_wsi_present2_params *params,
+                        bool *wait_fence_consumed);
 
    void (*wsi_destroy)(struct npt_renderer *renderer, uint64_t wsi);
 
@@ -407,11 +415,22 @@ npt_renderer_shmem_unref_async(struct npt_renderer *renderer,
 
 static inline int
 npt_renderer_create_host_blob(struct npt_renderer *renderer,
-                              uint64_t blob_id, uint64_t size)
+                              uint64_t blob_id, uint64_t size,
+                              uint32_t *out_res_id)
 {
+   if (out_res_id)
+      *out_res_id = 0;
    if (renderer->ops.create_host_blob)
-      return renderer->ops.create_host_blob(renderer, blob_id, size);
+      return renderer->ops.create_host_blob(renderer, blob_id, size,
+                                            out_res_id);
    return -1;
+}
+
+static inline void
+npt_renderer_destroy_host_blob(struct npt_renderer *renderer, uint32_t res_id)
+{
+   if (res_id && renderer->ops.destroy_host_blob)
+      renderer->ops.destroy_host_blob(renderer, res_id);
 }
 
 static inline bool
@@ -466,6 +485,22 @@ npt_renderer_wsi_present(struct npt_renderer *renderer, uint64_t wsi,
       close(wait_fence_fd);
 #endif
    }
+}
+
+static inline void
+npt_renderer_wsi_present2(struct npt_renderer *renderer,
+                          struct npt_unix_wsi_present2_params *params)
+{
+   bool consumed = false;
+   if (renderer->ops.wsi_present2) {
+      renderer->ops.wsi_present2(renderer, params, &consumed);
+      if (consumed)
+         params->wait_fence_consumed = 1;
+      return;
+   }
+   npt_renderer_wsi_present(renderer, params->wsi, params->image_index,
+                            params->wait_fence_fd, params->sync_interval);
+   params->wait_fence_consumed = 1;
 }
 
 static inline void

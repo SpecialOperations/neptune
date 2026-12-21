@@ -12,6 +12,7 @@
 #ifndef NPT_ENV_H
 #define NPT_ENV_H
 
+#include <stdatomic.h>
 #include <stdint.h>
 
 #include "npt_common.h"
@@ -90,6 +91,8 @@ struct npt_env {
    /* Cap on the frames a guest swapchain lets run ahead of the host GPU,
     * below what the app asks with SetMaximumFrameLatency.  0 = off. */
    uint32_t max_frame_latency;     /* NPT_MAX_FRAME_LATENCY */
+   _Atomic int trace_staging_budget; /* NPT_TRACE_STAGING */
+   bool vr_headless_mirror;          /* NPT_VR_HEADLESS_MIRROR */
 };
 
 extern struct npt_env npt_env;
@@ -105,5 +108,12 @@ void npt_env_force_perf(uint64_t perf_bits);
 /* unlikely(): "perf disabled" is the rare bisect path. */
 #define NPT_PERF(category)  (unlikely(npt_env.perf & NPT_PERF_##category))
 #define NPT_DEBUG(category) (unlikely(npt_env.debug & NPT_DEBUG_##category))
+
+static inline bool
+npt_env_vr_headless_mirror(void)
+{
+   npt_env_init();
+   return unlikely(npt_env.vr_headless_mirror);
+}
 
 #endif /* NPT_ENV_H */

@@ -38,6 +38,7 @@ static const GUID *const fence_tiers[] = { &NPT_IID_ID3D11Fence, NULL };
 /* Slot is a single atomic completed_value -- no type-specific fields. */
 struct npt_d3d11_fence_aux {
    struct npt_d3d11_feedback_aux base;
+   _Atomic uint64_t last_seen_val;
 };
 
 static void npt_d3d11_fence_aux_destroy(void *aux_raw);
@@ -51,6 +52,7 @@ npt_d3d11_fence_aux_init(struct npt_com_base *com,
    aux->base.fb_shmem = NULL;
    aux->base.fb_offset = 0;
    aux->base.registered = false;
+   atomic_store_explicit(&aux->last_seen_val, 0, memory_order_relaxed);
    com->aux_destroy = npt_d3d11_fence_aux_destroy;
    /* Slot alloc + REGISTER happen post-Create (aux_init has no
     * InitialValue).  QI-routed wrappers stay unregistered and fall
@@ -101,6 +103,8 @@ npt_d3d11_fence_finalize_create(struct npt_device *dev, void *wrapper,
       ((uint8_t *)shmem->mmap_ptr + fb_offset);
    atomic_store_explicit(&slot->completed_value, initial_value,
                          memory_order_relaxed);
+   atomic_store_explicit(&aux->last_seen_val, initial_value,
+                         memory_order_relaxed);
 
    aux->base.fb_shmem = shmem;
    aux->base.fb_offset = fb_offset;
@@ -135,6 +139,25 @@ fence_slot(struct npt_d3d11_fence_aux *aux)
       ((uint8_t *)aux->base.fb_shmem->mmap_ptr + aux->base.fb_offset);
 }
 
+static void
+fence_note_completed(struct npt_d3d11_fence_aux *aux, uint64_t val)
+{
+   if (!aux) {
+      npt_defer_on_gpu_sync();
+      return;
+   }
+   uint64_t prev = atomic_load_explicit(&aux->last_seen_val,
+                                        memory_order_relaxed);
+   while (val > prev) {
+      if (atomic_compare_exchange_weak_explicit(
+             &aux->last_seen_val, &prev, val,
+             memory_order_relaxed, memory_order_relaxed)) {
+         npt_defer_on_gpu_sync();
+         return;
+      }
+   }
+}
+
 static UINT64 NPT_STDMETHODCALLTYPE
 fence_GetCompletedValue_override(void *self)
 {
@@ -146,8 +169,10 @@ fence_GetCompletedValue_override(void *self)
    }
    /* Acquire pairs with the host's release-CAS.  Monotonic fences
     * mean any observed value is a valid lower bound. */
-   return atomic_load_explicit(&slot->completed_value,
-                               memory_order_acquire);
+   uint64_t val = atomic_load_explicit(&slot->completed_value,
+                                       memory_order_acquire);
+   fence_note_completed(aux, val);
+   return val;
 }
 
 static bool
@@ -197,9 +222,11 @@ fence_SetEventOnCompletion_override(void *self, UINT64 Value, HANDLE hEvent)
     * + escape + ring traffic.  D3D11 fences are monotonic, so no rewind
     * guard is needed; a stale-low read only means we fall through to
     * the normal arm -- conservative. */
+   uint64_t completed;
    if (slot && aux->base.registered &&
-       atomic_load_explicit(&slot->completed_value,
-                            memory_order_acquire) >= Value) {
+       (completed = atomic_load_explicit(&slot->completed_value,
+                                         memory_order_acquire)) >= Value) {
+      fence_note_completed(aux, completed);
       if (hEvent)
          SetEvent(hEvent);
       return NPT_S_OK;
@@ -210,6 +237,7 @@ fence_SetEventOnCompletion_override(void *self, UINT64 Value, HANDLE hEvent)
     * D3D12's).  Wait guest-side; never block the host ring. */
    if (!hEvent) {
       npt_event_block_until_value(dev, &fence_block_ops, self, Value);
+      fence_note_completed(aux, Value);
       return NPT_S_OK;
    }
 

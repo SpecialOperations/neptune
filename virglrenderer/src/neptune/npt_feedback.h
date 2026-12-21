@@ -202,6 +202,7 @@ npt_feedback_slot_ptr(struct npt_resource *res,
  * the decode thread. */
 #define NPT_FEEDBACK_POLL_INTERVAL_NS      (100000ull)
 #define NPT_FEEDBACK_POLL_IDLE_INTERVAL_NS (100000ull)
+#define NPT_FEEDBACK_IDLE_WAIT_NS          (1000000ull)
 
 /* How many decoded commands may pass between deadline checks on the
  * mid-stream path.  The poll runs after every command and commands

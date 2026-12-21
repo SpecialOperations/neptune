@@ -166,6 +166,14 @@ bool npt_dispatch_resource_update(struct npt_ring *ring,
                                   uint64_t byte_size,
                                   uint64_t copy_size);
 
+bool npt_dispatch_resource_inline_write(struct npt_ring *ring,
+                                        uint64_t context_id,
+                                        uint64_t resource_id,
+                                        uint32_t subresource,
+                                        const void *data,
+                                        uint32_t byte_size,
+                                        uint32_t access_flags);
+
 /* ==========================================================================
  * SHARED
  * ========================================================================== */
@@ -215,7 +223,8 @@ bool npt_dispatch_event_arm_fence(struct npt_ring *ring, uint64_t event_token,
  * eventfd and installs the pending-arm for the next submit_fence on
  * that ring (value-checked retirement; see npt_transport_defs.h). */
 bool npt_dispatch_event_gate_wait(struct npt_ring *ring, uint64_t fence_id,
-                                  uint64_t value, uint32_t ring_idx);
+                                  uint64_t value, uint32_t ring_idx,
+                                  uint32_t flags);
 
 bool npt_dispatch_event_release(struct npt_renderer *renderer,
                                 uint64_t event_token);

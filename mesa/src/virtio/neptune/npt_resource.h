@@ -20,7 +20,10 @@
 #define NPT_RESOURCE_H
 
 #include "npt_com.h"
+#include "npt_defer_sync.h"
+#include "npt_texture_layout.h"
 #include "npt_renderer.h"
+#include "util/list.h"
 
 struct npt_d3d11_buffer;
 struct npt_d3d11_texture;
@@ -29,8 +32,9 @@ struct npt_d3d11_texture;
  * Map shadow-staging rename ring
  * ========================================================================== */
 
-#define NPT_D3D_MAP_SLOT_INIT 1u
-#define NPT_D3D_MAP_SLOT_MAX  8u
+#define NPT_D3D_MAP_SLOT_INIT        1u
+#define NPT_D3D_MAP_SLOT_MAX         8u
+#define NPT_D3D_MAP_SLOT_MAX_STAGING 2u
 
 struct npt_d3d_map_slot {
    /* Ref into the per-device map_pool's current shmem (NULL until
@@ -52,6 +56,7 @@ struct npt_d3d_map_ring {
    struct npt_com_base *com;
    uint32_t aligned_slot_size;
    uint32_t active_count;
+   uint32_t max_slots;
    uint32_t current_slot;
    bool     is_mapped;
    uint32_t last_map_access_flags;
@@ -171,6 +176,7 @@ struct npt_d3d11_texture_desc {
    uint32_t cpu_access_flags;
    uint32_t misc_flags;
    D3D11_TEXTURE_LAYOUT texture_layout;
+   uint8_t dimension;
 };
 
 /* Must be called before any Map(); otherwise dimensions are 0 and
@@ -227,13 +233,17 @@ bool npt_d3d11_texture_get_is_mapped(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_usage(const struct npt_d3d11_texture *t);
 struct npt_d3d11_texture_aux;
 const struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux_const(const struct npt_d3d11_texture *t);
+struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux(struct npt_d3d11_texture *t);
 void npt_d3d11_texture_set_mapped_state(struct npt_d3d11_texture *t,
                                         uint32_t subresource,
                                         uint32_t row_pitch,
+                                        uint32_t depth_pitch,
                                         uint32_t byte_size,
                                         uint32_t access_flags);
 void npt_d3d11_texture_clear_mapped_state(struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_last_map_subresource(const struct npt_d3d11_texture *t);
+uint32_t npt_d3d11_texture_get_last_map_row_pitch(const struct npt_d3d11_texture *t);
+uint32_t npt_d3d11_texture_get_last_map_depth_pitch(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_last_map_byte_size(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_last_map_access_flags(const struct npt_d3d11_texture *t);
 
@@ -242,8 +252,14 @@ uint32_t npt_d3d11_texture_get_last_map_access_flags(const struct npt_d3d11_text
  * wire trip and Unmap fires async. */
 uint32_t npt_d3d11_texture_get_cached_row_pitch(const struct npt_d3d11_texture *t);
 uint32_t npt_d3d11_texture_get_cached_depth_pitch(const struct npt_d3d11_texture *t);
+uint32_t npt_d3d11_texture_get_cached_pitch_subresource(const struct npt_d3d11_texture *t);
 void npt_d3d11_texture_set_cached_pitches(struct npt_d3d11_texture *t,
+                                          uint32_t subresource,
                                           uint32_t row_pitch, uint32_t depth_pitch);
+bool npt_d3d11_texture_is_host_dirty(const struct npt_d3d11_texture *t);
+void npt_d3d11_texture_mark_host_dirty(struct npt_d3d11_texture *t);
+bool npt_d3d11_texture_sub_is_fresh(const struct npt_d3d11_texture *t, uint32_t subresource);
+void npt_d3d11_texture_mark_sub_written(struct npt_d3d11_texture *t, uint32_t subresource);
 
 uint32_t npt_d3d11_texture_get_subresource_byte_size(const struct npt_d3d11_texture *t,
                                                      uint32_t subresource,
@@ -262,6 +278,11 @@ void npt_d3d11_texture_get_mip_dimensions(const struct npt_d3d11_texture *t,
                                           uint32_t subresource,
                                           uint32_t *out_height,
                                           uint32_t *out_depth);
+void npt_d3d11_texture_get_mip_dimensions_full(const struct npt_d3d11_texture *t,
+                                               uint32_t subresource,
+                                               uint32_t *out_width,
+                                               uint32_t *out_height,
+                                               uint32_t *out_depth);
 
 /* 0 = unknown / unsupported format. */
 uint32_t npt_d3d11_texture_get_bytes_per_pixel(const struct npt_d3d11_texture *t);
@@ -297,18 +318,43 @@ struct npt_d3d11_buffer_aux {
    bool has_desc;
    struct npt_d3d_map_ring map_ring;
    /* Obelisk: deferred sync of dynamic vertex/index buffers (see npt_overrides_d3d11_context.c).
-    * defer: -1 not decided yet, 0 never deferred, 1 deferred. pend_dirty: the current slot holds writes the host may
-    * not have; pend_discard: the next ship must rename the host buffer first; [synced_lo, synced_hi): bytes shipped
-    * since the last Map. */
+    * defer: -1 not decided yet, 0 never deferred, 1 deferred. */
    int8_t defer;
-   bool pend_dirty, pend_discard;
-   uint32_t synced_lo, synced_hi;
-   /* Instance zero and a distant vertex span are often reused together. */
-   uint32_t other_lo, other_hi;
+   struct npt_defer_tracker defer_sync;
+   uint64_t d3d11_dev_id;
+   struct list_head pend_head;
+   bool in_pend_list;
    /* Bounds of the last indexed draw, valid until the next Map. */
    uint32_t index_offset, index_count, index_min, index_max;
    uint8_t index_size;
+   bool host_dirty_from_gpu;
+   bool cpu_written;
+   bool readback_flush_pending;
+   _Atomic bool ia_bound_ever;
+   /* Inline WRITE_DISCARD shadow + deferred CB write state (<= 16 KiB). */
+   uint8_t *inline_buf;
+   struct list_head inline_pend_head;
+   struct npt_ring *inline_ring;
+   uint64_t inline_ctx_id;
+   bool in_inline_pend_list;
+   bool inline_mapped;
+   bool inline_last_write;
+   /* Coarse static IB min/max bounds cache (1024-index blocks). */
+   struct npt_static_ib_block {
+      uint32_t min_idx;
+      uint32_t max_idx;
+   } *ib_blocks16, *ib_blocks32;
+   uint32_t ib_blocks16_count;
+   uint32_t ib_blocks32_count;
+   bool ib_blocks_valid;
 };
+
+#define NPT_STATIC_IB_BLOCK_SHIFT 10u
+#define NPT_STATIC_IB_BLOCK_SIZE  (1u << NPT_STATIC_IB_BLOCK_SHIFT)
+
+void npt_d3d11_buffer_build_static_ib(struct npt_d3d11_buffer *b,
+                                      const void *data, uint32_t byte_width);
+void npt_d3d11_buffer_invalidate_static_ib(struct npt_d3d11_buffer *b);
 
 struct npt_d3d11_buffer_aux *npt_d3d11_buffer_get_aux(struct npt_d3d11_buffer *b);
 /* Obelisk: called with the wrapper when a buffer is destroyed (drops it from the deferred-sync bindings). */
@@ -331,10 +377,17 @@ struct npt_d3d11_texture_aux {
    /* Pitches from the first sync MAP_RESOURCE; reused by the
     * WRITE_DISCARD / WRITE_NO_OVERWRITE fast path. */
    uint32_t cached_row_pitch, cached_depth_pitch;
+   uint32_t cached_pitch_subresource;
+   bool host_dirty_from_gpu;
+   bool readback_flush_pending;
+   uint64_t cpu_written_sub_mask;
+   uint32_t last_written_sub;
    /* Per-Map state for the matching Unmap. */
    uint32_t last_map_subresource;
    uint32_t last_map_row_pitch;
+   uint32_t last_map_depth_pitch;
    uint32_t last_map_byte_size;
+   uint8_t dimension;
    struct npt_d3d_map_ring map_ring;
 };
 

@@ -18,12 +18,18 @@
 #if defined(__WINE__)
 #include "nptunix/npt_unixlib.h"
 
-/* Wine PE build: ids are allocated from a process-wide counter held by
- * the unixlib so d3d11.dll / dxgi.dll (which share the single host
- * context wired up by npt_device_acquire) don't collide. */
+/* Wine PE build: share one counter across DLLs via the singleton
+ * npt_device so d3d11.dll / dxgi.dll / d3d12.dll (which share the
+ * single host context wired up by npt_device_acquire) don't collide
+ * without crossing the unixlib bridge.  Falls back to the unixlib
+ * counter before the DLL acquires a device or after its last release. */
 uint64_t
 npt_com_allocate_next_id(void)
 {
+   struct npt_device *dev = npt_device_peek_wine();
+   if (dev)
+      return atomic_fetch_add_explicit(&dev->next_obj_id, 1,
+                                       memory_order_relaxed);
    if (npt_unixlib_ensure_init() != 0)
       return 0;
    struct npt_unix_alloc_obj_id_params p = { 0 };
@@ -123,6 +129,28 @@ struct npt_com_qi_memo_entry {
 
 static mtx_t g_qi_memo_mutex;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+static inline struct npt_com_qi_memo_entry *
+qi_memo_load_acquire(struct npt_com_qi_memo_entry *const *p)
+{
+   struct npt_com_qi_memo_entry *v =
+      *(struct npt_com_qi_memo_entry *const volatile *)p;
+   MemoryBarrier();
+   return v;
+}
+
+static inline void
+qi_memo_store_release(struct npt_com_qi_memo_entry **p,
+                      struct npt_com_qi_memo_entry *v)
+{
+   MemoryBarrier();
+   *(struct npt_com_qi_memo_entry *volatile *)p = v;
+}
+#else
+#define qi_memo_load_acquire(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define qi_memo_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#endif
+
 typedef uint32_t (NPT_STDMETHODCALLTYPE *npt_com_unknown_ref_fn)(void *);
 
 static uint32_t
@@ -151,9 +179,11 @@ npt_com_qi_memo_find_locked(struct npt_com_base *com, const GUID *riid)
 static void
 npt_com_qi_memo_flush(struct npt_com_base *com)
 {
+   if (qi_memo_load_acquire(&com->qi_memo) == NULL)
+      return;
    mtx_lock(&g_qi_memo_mutex);
    struct npt_com_qi_memo_entry *e = com->qi_memo;
-   com->qi_memo = NULL;
+   qi_memo_store_release(&com->qi_memo, NULL);
    mtx_unlock(&g_qi_memo_mutex);
    while (e) {
       struct npt_com_qi_memo_entry *next = e->next;
@@ -849,7 +879,7 @@ npt_com_query_interface_host(void *self, const GUID *riid, void **ppvObject)
          keep = wrapper;
       }
       fresh->next = com->qi_memo;
-      com->qi_memo = fresh;
+      qi_memo_store_release(&com->qi_memo, fresh);
       fresh = NULL;
    } else {
       /* Entry allocation failed: answer unmemoized. */

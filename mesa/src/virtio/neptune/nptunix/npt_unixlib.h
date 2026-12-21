@@ -90,6 +90,22 @@ struct npt_unix_wsi_present_params {
    uint32_t sync_interval;   /* the Present's SyncInterval: 0 asks for no vsync */
 };
 
+#define NPT_WSI_PRESENT2_GPU_SYNC (1u << 0)
+struct npt_unix_wsi_present2_params {
+   uint64_t wsi;
+   uint32_t image_index;
+   int result;
+   int wait_fence_fd;
+   uint32_t wait_fence_consumed;
+   uint32_t sync_interval;
+   uint32_t flags;
+   uint32_t wait_event_id;
+   uint32_t signal_event_id;
+   uint32_t pad;
+   uint64_t wait_value;
+   uint64_t signal_value;
+};
+
 /*
  * Per-image release COUNTS (NOT a bitmask): a fast client can fire
  * multiple idles for the same image between drain polls; a bitmask
@@ -255,6 +271,7 @@ enum npt_unix_funcs {
    npt_unix_singleton_publish,
    npt_unix_singleton_release,
    npt_unix_alloc_obj_id,
+   npt_unix_wsi_present2,
    npt_unix_funcs_count,
 };
 

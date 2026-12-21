@@ -23,6 +23,7 @@
 #include "npt_heap12.h"
 #include "npt_overrides.h"
 #include "npt_profile.h"
+#include "npt_resource.h"
 #include "npt_queue.h"
 #include "npt_ring.h"
 #include "npt_shared.h"
@@ -62,7 +63,7 @@ static void
 npt_context_ring_monitor_fini(struct npt_context *ctx);
 
 static void
-npt_resource_free(struct npt_resource *res)
+npt_resource_release_backing(struct npt_resource *res)
 {
    switch (res->fd_type) {
    case VIRGL_RESOURCE_FD_SHM:
@@ -80,45 +81,193 @@ npt_resource_free(struct npt_resource *res)
       break;
    }
 
-   free(res);
+   res->u.data = NULL;
+   res->u.fd = -1;
+   res->size = 0;
+   res->fd_type = 0;
+   res->iov_owned = false;
 }
 
-static void
-npt_context_free_resource(struct hash_entry *entry)
+static struct npt_resource *
+npt_resource_alloc_locked(struct npt_context *ctx, uint32_t *out_gen)
 {
-   npt_resource_free(entry->data);
+   if (!ctx->res_freelist) {
+      struct npt_resource_slab *slab = calloc(1, sizeof(*slab));
+      if (!slab)
+         return NULL;
+      slab->next = ctx->res_slabs;
+      ctx->res_slabs = slab;
+      for (uint32_t i = NPT_RES_SLAB_SIZE; i > 1u; i--) {
+         struct npt_resource *item = &slab->items[i - 1u];
+         item->u.fd = -1;
+         item->next_free = ctx->res_freelist;
+         ctx->res_freelist = item;
+      }
+      struct npt_resource *first = &slab->items[0];
+      uint32_t gen = ++ctx->res_next_gen;
+      if (unlikely(gen == 0u))
+         gen = ++ctx->res_next_gen;
+      first->u.fd = -1;
+      *out_gen = gen;
+      return first;
+   }
+
+   struct npt_resource *res = ctx->res_freelist;
+   ctx->res_freelist = res->next_free;
+   res->next_free = NULL;
+   res->res_id = 0;
+   res->fd_type = 0;
+   res->iov_owned = false;
+   res->u.fd = -1;
+   res->u.data = NULL;
+   res->size = 0;
+   uint32_t gen = ++ctx->res_next_gen;
+   if (unlikely(gen == 0u))
+      gen = ++ctx->res_next_gen;
+   *out_gen = gen;
+   return res;
+}
+
+static inline void
+npt_fast_res_write_slot(struct npt_fast_res_slot *slot,
+                        struct npt_resource *res,
+                        uint32_t res_gen)
+{
+   uint32_t seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+   atomic_store_explicit(&slot->seq, seq + 1u, memory_order_relaxed);
+   atomic_thread_fence(memory_order_release);
+   atomic_store_explicit(&slot->res, res, memory_order_relaxed);
+   atomic_store_explicit(&slot->res_gen, res_gen, memory_order_relaxed);
+   atomic_store_explicit(&slot->seq, seq + 2u, memory_order_release);
+}
+
+static inline int
+npt_fast_res_lookup_raw(struct npt_context *ctx,
+                        uint32_t res_id,
+                        struct npt_resource **out_res,
+                        uint32_t *out_gen)
+{
+   if (!res_id || (uint64_t)(res_id - 1u) >= NPT_FAST_RES_MAX_ID)
+      return -1;
+   const uint32_t idx = res_id - 1u;
+   const uint32_t c = idx >> NPT_FAST_RES_CHUNK_SHIFT;
+   const uint32_t s = idx & (NPT_FAST_RES_CHUNK_SIZE - 1u);
+   struct npt_fast_res_slot *chunk =
+      atomic_load_explicit(&ctx->fast_res_chunks[c], memory_order_acquire);
+   if (!chunk)
+      return atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_acquire) ? -1 : 0;
+
+   struct npt_fast_res_slot *slot = &chunk[s];
+   for (unsigned attempt = 0; attempt < 2u; attempt++) {
+      const uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+      if (unlikely(s0 & 1u))
+         continue;
+      struct npt_resource *res =
+         atomic_load_explicit(&slot->res, memory_order_relaxed);
+      const uint32_t gen =
+         atomic_load_explicit(&slot->res_gen, memory_order_relaxed);
+      atomic_thread_fence(memory_order_acquire);
+      if (likely(atomic_load_explicit(&slot->seq, memory_order_relaxed) == s0)) {
+         if (!res)
+            return atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_acquire) ? -1 : 0;
+         *out_res = res;
+         *out_gen = gen;
+         return 1;
+      }
+   }
+   return -1;
+}
+
+static struct npt_resource *
+npt_context_get_resource_locked(struct npt_context *ctx, uint32_t res_id)
+{
+   if (res_id && (uint64_t)(res_id - 1u) < NPT_FAST_RES_MAX_ID) {
+      const uint32_t idx = res_id - 1u;
+      struct npt_fast_res_slot *chunk =
+         atomic_load_explicit(&ctx->fast_res_chunks[idx >> NPT_FAST_RES_CHUNK_SHIFT],
+                              memory_order_relaxed);
+      if (chunk) {
+         struct npt_resource *res = atomic_load_explicit(
+            &chunk[idx & (NPT_FAST_RES_CHUNK_SIZE - 1u)].res,
+            memory_order_relaxed);
+         if (res)
+            return res;
+      }
+   }
+   if (!atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_acquire))
+      return NULL;
+   const struct hash_entry *entry =
+      _mesa_hash_table_search(ctx->resource_table, &res_id);
+   return entry ? entry->data : NULL;
+}
+
+struct npt_resource *
+npt_context_get_resource(struct npt_context *ctx, uint32_t res_id)
+{
+   struct npt_resource *res = NULL;
+   uint32_t gen = 0;
+   const int rc = npt_fast_res_lookup_raw(ctx, res_id, &res, &gen);
+   if (likely(rc >= 0))
+      return rc ? res : NULL;
+
+   mtx_lock(&ctx->resource_mutex);
+   res = npt_context_get_resource_locked(ctx, res_id);
+   mtx_unlock(&ctx->resource_mutex);
+   return res;
 }
 
 struct npt_resource *
 npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
 {
-   mtx_lock(&ctx->resource_mutex);
-   const struct hash_entry *entry =
-      _mesa_hash_table_search(ctx->resource_table, &res_id);
-   struct npt_resource *res = entry ? entry->data : NULL;
-   if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data)
-      res->pin_count++;
-   else
-      res = NULL;
-   mtx_unlock(&ctx->resource_mutex);
+   struct npt_resource *res = NULL;
+   uint32_t gen = 0;
+   const int rc = npt_fast_res_lookup_raw(ctx, res_id, &res, &gen);
+   if (likely(rc == 1)) {
+      uint64_t st = atomic_load_explicit(&res->ref_state, memory_order_acquire);
+      while ((uint32_t)(st >> 32) == gen && (uint32_t)st > 0u) {
+         if (atomic_compare_exchange_weak_explicit(
+                &res->ref_state, &st, st + 1ull,
+                memory_order_acq_rel, memory_order_acquire)) {
+            if (res->fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data)
+               return res;
+            npt_context_unpin_resource(ctx, res);
+            return NULL;
+         }
+      }
+      return NULL;
+   }
+   if (likely(rc == 0))
+      return NULL;
 
+   mtx_lock(&ctx->resource_mutex);
+   res = npt_context_get_resource_locked(ctx, res_id);
+   if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data) {
+      atomic_fetch_add_explicit(&res->ref_state, 1ull, memory_order_acq_rel);
+   } else {
+      res = NULL;
+   }
+   mtx_unlock(&ctx->resource_mutex);
    return res;
 }
 
 void
 npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res)
 {
-   mtx_lock(&ctx->resource_mutex);
-   assert(res->pin_count > 0);
-   res->pin_count--;
-   const bool free_now = res->zombie && res->pin_count == 0;
-   mtx_unlock(&ctx->resource_mutex);
+   const uint64_t prev = atomic_fetch_sub_explicit(&res->ref_state, 1ull,
+                                                   memory_order_acq_rel);
+   const uint32_t old_refs = (uint32_t)prev;
+   assert(old_refs > 0u);
+   if (likely(old_refs > 1u))
+      return;
 
-   if (free_now) {
-      npt_log("last pin on zombie res %u dropped; "
-              "completing deferred munmap", res->res_id);
-      npt_resource_free(res);
-   }
+   npt_log("last pin on zombie res %u dropped; "
+           "completing deferred munmap", res->res_id);
+   npt_resource_release_backing(res);
+
+   mtx_lock(&ctx->resource_mutex);
+   res->next_free = ctx->res_freelist;
+   ctx->res_freelist = res;
+   mtx_unlock(&ctx->resource_mutex);
 }
 
 /* Overrides are set only where the default dispatcher cannot cope:
@@ -178,6 +327,75 @@ npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
    return false;
 }
 
+static inline uint32_t
+npt_lookup_cache_slot(uint64_t id)
+{
+   /* Guest IDs are dense sequential integers (1, 2, 3...) or aligned
+    * pointers; keep the low bits so consecutive IDs spread across slots. */
+   return (uint32_t)(id ^ (id >> 11) ^ (id >> 22)) &
+          (NPT_CS_LOOKUP_CACHE_SIZE - 1u);
+}
+
+static inline void
+npt_fast_obj_write_slot(struct npt_fast_obj_slot *slot,
+                        void *host_ptr,
+                        npt_object_type type)
+{
+   uint32_t seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+   atomic_store_explicit(&slot->seq, seq + 1u, memory_order_relaxed);
+   atomic_thread_fence(memory_order_release);
+   atomic_store_explicit(&slot->host_ptr, host_ptr, memory_order_relaxed);
+   atomic_store_explicit(&slot->type, (uint32_t)type, memory_order_relaxed);
+   atomic_store_explicit(&slot->seq, seq + 2u, memory_order_release);
+}
+
+static inline void
+npt_object_bump_gen_locked(struct npt_context *ctx, uint64_t id)
+{
+   /* Record evicted slot in ring before bumping object_gen so decoders
+    * <= 8 invalidations behind can clear only changed slots. */
+   uint64_t g = atomic_load_explicit(&ctx->object_gen, memory_order_relaxed);
+   atomic_store_explicit(
+      &ctx->unregister_slots[g & (NPT_UNREGISTER_RING_SIZE - 1u)],
+      npt_lookup_cache_slot(id), memory_order_release);
+   atomic_store_explicit(&ctx->object_gen, g + 1u, memory_order_release);
+}
+
+static inline int
+npt_fast_obj_lookup_raw(struct npt_context *ctx,
+                        uint64_t id,
+                        void **out_ptr,
+                        npt_object_type *out_type)
+{
+   if (!id || (id - 1u) >= NPT_FAST_OBJ_MAX_ID)
+      return -1;
+   const uint32_t idx = (uint32_t)(id - 1u);
+   const uint32_t c = idx >> NPT_FAST_OBJ_CHUNK_SHIFT;
+   const uint32_t s = idx & (NPT_FAST_OBJ_CHUNK_SIZE - 1u);
+   struct npt_fast_obj_slot *chunk =
+      atomic_load_explicit(&ctx->fast_obj_chunks[c], memory_order_acquire);
+   if (!chunk)
+      return atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_acquire) ? -1 : 0;
+
+   struct npt_fast_obj_slot *slot = &chunk[s];
+   for (unsigned attempt = 0; attempt < 2u; attempt++) {
+      const uint32_t s0 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+      if (unlikely(s0 & 1u))
+         continue;
+      void *ptr = atomic_load_explicit(&slot->host_ptr, memory_order_relaxed);
+      const uint32_t ty = atomic_load_explicit(&slot->type, memory_order_relaxed);
+      atomic_thread_fence(memory_order_acquire);
+      if (likely(atomic_load_explicit(&slot->seq, memory_order_relaxed) == s0)) {
+         if (!ptr)
+            return atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_acquire) ? -1 : 0;
+         *out_ptr = ptr;
+         *out_type = (npt_object_type)ty;
+         return 1;
+      }
+   }
+   return -1;
+}
+
 void
 npt_context_register_object(struct npt_context *ctx,
                             uint64_t id,
@@ -189,20 +407,64 @@ npt_context_register_object(struct npt_context *ctx,
 
    mtx_lock(&ctx->object_mutex);
 
+   if ((id - 1u) < NPT_FAST_OBJ_MAX_ID) {
+      const uint32_t idx = (uint32_t)(id - 1u);
+      const uint32_t c = idx >> NPT_FAST_OBJ_CHUNK_SHIFT;
+      const uint32_t s = idx & (NPT_FAST_OBJ_CHUNK_SIZE - 1u);
+      struct npt_fast_obj_slot *chunk =
+         atomic_load_explicit(&ctx->fast_obj_chunks[c], memory_order_relaxed);
+      if (!chunk) {
+         chunk = calloc(NPT_FAST_OBJ_CHUNK_SIZE, sizeof(*chunk));
+         if (chunk)
+            atomic_store_explicit(&ctx->fast_obj_chunks[c], chunk,
+                                  memory_order_release);
+      }
+      if (chunk) {
+         struct npt_fast_obj_slot *slot = &chunk[s];
+         void *cur_ptr =
+            atomic_load_explicit(&slot->host_ptr, memory_order_relaxed);
+         const npt_object_type cur_type =
+            (npt_object_type)atomic_load_explicit(&slot->type,
+                                                  memory_order_relaxed);
+         if (cur_ptr) {
+            if (cur_type != type) {
+               if (cur_type == NPT_OBJECT_TYPE_IUNKNOWN ||
+                   npt_object_type_has_ancestor(type, cur_type)) {
+                  npt_fast_obj_write_slot(slot, cur_ptr, type);
+                  npt_object_bump_gen_locked(ctx, id);
+               } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
+                          !npt_object_type_has_ancestor(cur_type, type)) {
+                  npt_log("object table: id 0x%016" PRIx64
+                          " re-registered with unrelated type %u (was %u)",
+                          id, (unsigned)type, (unsigned)cur_type);
+               }
+            }
+            mtx_unlock(&ctx->object_mutex);
+            return;
+         }
+
+         if (!atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_relaxed) ||
+             !_mesa_hash_table_search(ctx->object_table, &id)) {
+            npt_fast_obj_write_slot(slot, obj, type);
+            mtx_unlock(&ctx->object_mutex);
+            npt_d3dmetal_on_register_object(obj, type);
+            return;
+         }
+      } else {
+         atomic_store_explicit(&ctx->fast_obj_has_overflow, true, memory_order_release);
+      }
+   } else {
+      atomic_store_explicit(&ctx->fast_obj_has_overflow, true, memory_order_release);
+   }
+
    struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
    if (entry) {
       struct npt_object *existing = entry->data;
-      /* COM objects share one physical pointer across version-
-       * compatible interfaces, so QI re-registration with a different
-       * type is routine.  Replace IUNKNOWN or upgrade to a derived
-       * type; unrelated types log and keep the existing entry (helps
-       * catch wrapper-lifetime bugs). */
       if (existing->type != type) {
          if (existing->type == NPT_OBJECT_TYPE_IUNKNOWN ||
              npt_object_type_has_ancestor(type, existing->type)) {
             existing->type = type;
-            atomic_fetch_add_explicit(&ctx->object_gen, 1,
-                                      memory_order_release);
+            npt_object_bump_gen_locked(ctx, id);
          } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
                     !npt_object_type_has_ancestor(existing->type, type)) {
             npt_log("object table: id 0x%016" PRIx64
@@ -236,13 +498,29 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
       return;
 
    mtx_lock(&ctx->object_mutex);
-   struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
-   if (entry) {
-      free(entry->data);
-      _mesa_hash_table_remove(ctx->object_table, entry);
-      /* Invalidate every decoder's lookup cache before the id can be
-       * reused by a new object. */
-      atomic_fetch_add_explicit(&ctx->object_gen, 1, memory_order_release);
+   if ((id - 1u) < NPT_FAST_OBJ_MAX_ID) {
+      const uint32_t idx = (uint32_t)(id - 1u);
+      struct npt_fast_obj_slot *chunk =
+         atomic_load_explicit(&ctx->fast_obj_chunks[idx >> NPT_FAST_OBJ_CHUNK_SHIFT],
+                              memory_order_relaxed);
+      if (chunk) {
+         struct npt_fast_obj_slot *slot =
+            &chunk[idx & (NPT_FAST_OBJ_CHUNK_SIZE - 1u)];
+         if (atomic_load_explicit(&slot->host_ptr, memory_order_relaxed)) {
+            npt_fast_obj_write_slot(slot, NULL, 0);
+            npt_object_bump_gen_locked(ctx, id);
+            mtx_unlock(&ctx->object_mutex);
+            return;
+         }
+      }
+   }
+   if (atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_relaxed)) {
+      struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
+      if (entry) {
+         free(entry->data);
+         _mesa_hash_table_remove(ctx->object_table, entry);
+         npt_object_bump_gen_locked(ctx, id);
+      }
    }
    mtx_unlock(&ctx->object_mutex);
 }
@@ -267,6 +545,49 @@ npt_object_type_is_compatible(npt_object_type actual,
           npt_object_type_has_ancestor(expected, actual);
 }
 
+bool
+npt_context_type_is(npt_object_type actual, npt_object_type want)
+{
+   return actual != 0 && npt_object_type_is_compatible(actual, want);
+}
+
+static void
+npt_context_lookup_slow_locked(struct npt_context *ctx,
+                               uint64_t id,
+                               void **out_ptr,
+                               npt_object_type *out_type)
+{
+   if ((id - 1u) < NPT_FAST_OBJ_MAX_ID) {
+      const uint32_t idx = (uint32_t)(id - 1u);
+      struct npt_fast_obj_slot *chunk =
+         atomic_load_explicit(&ctx->fast_obj_chunks[idx >> NPT_FAST_OBJ_CHUNK_SHIFT],
+                              memory_order_relaxed);
+      if (chunk) {
+         struct npt_fast_obj_slot *slot =
+            &chunk[idx & (NPT_FAST_OBJ_CHUNK_SIZE - 1u)];
+         void *ptr = atomic_load_explicit(&slot->host_ptr, memory_order_relaxed);
+         if (ptr) {
+            *out_ptr = ptr;
+            *out_type = (npt_object_type)atomic_load_explicit(
+               &slot->type, memory_order_relaxed);
+            return;
+         }
+      }
+   }
+   if (atomic_load_explicit(&ctx->fast_obj_has_overflow, memory_order_acquire)) {
+      const struct hash_entry *entry =
+         _mesa_hash_table_search(ctx->object_table, &id);
+      if (entry) {
+         const struct npt_object *obj = entry->data;
+         *out_ptr = obj->host_ptr;
+         *out_type = obj->type;
+         return;
+      }
+   }
+   *out_ptr = NULL;
+   *out_type = 0;
+}
+
 /* Callers pick an API family with this for an id that is legitimately
  * either one, so a mismatch is an expected answer rather than a violation
  * to diagnose. */
@@ -276,38 +597,124 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
 {
    if (!id)
       return false;
+   void *host_ptr = NULL;
+   npt_object_type actual = 0;
+   const int rc = npt_fast_obj_lookup_raw(ctx, id, &host_ptr, &actual);
+   if (likely(rc >= 0))
+      return rc && npt_object_type_is_compatible(actual, want);
+
    mtx_lock(&ctx->object_mutex);
-   const struct hash_entry *entry =
-      _mesa_hash_table_search(ctx->object_table, &id);
-   const struct npt_object *obj = entry ? entry->data : NULL;
-   const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
+   npt_context_lookup_slow_locked(ctx, id, &host_ptr, &actual);
    mtx_unlock(&ctx->object_mutex);
-   return obj && npt_object_type_is_compatible(actual, want);
+   return host_ptr && npt_object_type_is_compatible(actual, want);
 }
 
-static inline uint32_t
-npt_lookup_cache_slot(uint64_t id)
-{
-   /* ids are COM pointers (16-byte aligned) or small monotonic guest
-    * counters; fold the useful bits down. */
-   return (uint32_t)((id >> 4) ^ (id >> 16) ^ (id >> 28)) &
-          (NPT_CS_LOOKUP_CACHE_SIZE - 1);
-}
-
-/* Obelisk diagnostic: ids that missed a lookup, to report a later (racing) registration of the same id. */
+/* Diagnostic: ids that missed a lookup, gated behind NPT_DEBUG=object_diag. */
 static _Atomic uint64_t npt_diag_missed[64];
 static _Atomic unsigned npt_diag_missed_pos;
 static void npt_diag_note_miss(uint64_t id)
 {
-   npt_diag_missed[atomic_fetch_add(&npt_diag_missed_pos, 1) % 64] = id;
+   if (likely(!NPT_DEBUG(OBJECT_DIAG)))
+      return;
+   const unsigned pos =
+      atomic_fetch_add_explicit(&npt_diag_missed_pos, 1u, memory_order_relaxed);
+   atomic_store_explicit(&npt_diag_missed[pos & 63u], id, memory_order_relaxed);
 }
 static bool npt_diag_was_missed(uint64_t id)
 {
-   for (unsigned i = 0; i < 64; i++)
-      if (npt_diag_missed[i] == id) return true;
+   if (likely(!NPT_DEBUG(OBJECT_DIAG)))
+      return false;
+   if (atomic_load_explicit(&npt_diag_missed_pos, memory_order_relaxed) == 0u)
+      return false;
+   for (unsigned i = 0; i < 64u; i++) {
+      if (atomic_load_explicit(&npt_diag_missed[i], memory_order_relaxed) == id)
+         return true;
+   }
    return false;
 }
 
+static inline void
+npt_decoder_sync_gen(struct npt_context *ctx, struct npt_cs_decoder *dec)
+{
+   uint64_t gen =
+      atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
+   if (unlikely(dec->lookup_gen != gen)) {
+      dec->last_self_id = 0;
+      uint64_t delta = gen - dec->lookup_gen;
+      if (delta <= 8u) {
+         for (uint64_t k = 0; k < delta; k++) {
+            uint32_t slot = atomic_load_explicit(
+               &ctx->unregister_slots[(dec->lookup_gen + k) & (NPT_UNREGISTER_RING_SIZE - 1u)],
+               memory_order_acquire);
+            dec->lookup_cache[slot].id = 0;
+         }
+         uint64_t gen2 =
+            atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
+         if (unlikely(gen2 != gen)) {
+            memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
+            gen = gen2;
+         }
+      } else {
+         memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
+      }
+      dec->lookup_gen = gen;
+   }
+}
+
+static inline struct npt_cs_lookup_entry *
+npt_decoder_cache_slot_sync(struct npt_context *ctx,
+                            struct npt_cs_decoder *dec,
+                            uint64_t id)
+{
+   if (unlikely(!dec->cache_synced_in_cmd))
+      npt_decoder_sync_gen(ctx, dec);
+   return &dec->lookup_cache[npt_lookup_cache_slot(id)];
+}
+
+void *
+npt_context_lookup_object_cached(struct npt_context *ctx,
+                                 struct npt_cs_decoder *dec,
+                                 uint64_t id,
+                                 npt_object_type expected,
+                                 npt_object_type *out_actual_type)
+{
+   if (out_actual_type)
+      *out_actual_type = 0;
+   if (!id)
+      return NULL;
+
+   struct npt_cs_lookup_entry *ce = NULL;
+   if (likely(dec)) {
+      ce = npt_decoder_cache_slot_sync(ctx, dec, id);
+      if (likely(ce->id == id)) {
+         const npt_object_type cached_type = (npt_object_type)ce->type;
+         if (out_actual_type)
+            *out_actual_type = cached_type;
+         return npt_object_type_is_compatible(cached_type, expected)
+            ? ce->host_ptr : NULL;
+      }
+   }
+
+   void *host_ptr = NULL;
+   npt_object_type actual = 0;
+   const int rc = npt_fast_obj_lookup_raw(ctx, id, &host_ptr, &actual);
+   if (unlikely(rc < 0)) {
+      mtx_lock(&ctx->object_mutex);
+      npt_context_lookup_slow_locked(ctx, id, &host_ptr, &actual);
+      mtx_unlock(&ctx->object_mutex);
+   }
+   if (!host_ptr)
+      return NULL;
+
+   if (ce) {
+      ce->id = id;
+      ce->host_ptr = host_ptr;
+      ce->type = (uint32_t)actual;
+   }
+   if (out_actual_type)
+      *out_actual_type = actual;
+   return npt_object_type_is_compatible(actual, expected) ? host_ptr : NULL;
+}
 
 /* On a non-permissive failure of a nonzero id, sets *miss and leaves
  * the error policy to the caller: npt_context_lookup_object goes
@@ -329,57 +736,54 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
     * can never hand out an id that was removed before this call. */
    struct npt_cs_lookup_entry *ce = NULL;
    if (likely(dec)) {
-      const uint64_t gen =
-         atomic_load_explicit(&ctx->object_gen, memory_order_acquire);
-      if (unlikely(dec->lookup_gen != gen)) {
-         memset(dec->lookup_cache, 0, sizeof(dec->lookup_cache));
-         dec->lookup_gen = gen;
-      }
-      ce = &dec->lookup_cache[npt_lookup_cache_slot(id)];
+      ce = npt_decoder_cache_slot_sync(ctx, dec, id);
       if (likely(ce->id == id &&
                  npt_object_type_is_compatible((npt_object_type)ce->type,
                                                expected))) {
-         if (npt_profile_enabled())
+         if (unlikely(npt_profile_enabled()))
             npt_profile_record_lookup(0, false, 0);
          return ce->host_ptr;
       }
    }
 
    const uint64_t prof_t0 =
-      npt_profile_enabled() ? npt_profile_now_ns() : 0;
-   mtx_lock(&ctx->object_mutex);
-   const struct hash_entry *entry =
-      _mesa_hash_table_search(ctx->object_table, &id);
-   const struct npt_object *obj = entry ? entry->data : NULL;
-   const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
-   void *host_ptr = obj ? obj->host_ptr : NULL;
-   mtx_unlock(&ctx->object_mutex);
-   if (obj && ce) {
+      unlikely(npt_profile_enabled()) ? npt_profile_now_ns() : 0;
+   void *host_ptr = NULL;
+   npt_object_type actual = 0;
+   const int rc = npt_fast_obj_lookup_raw(ctx, id, &host_ptr, &actual);
+   if (unlikely(rc < 0)) {
+      mtx_lock(&ctx->object_mutex);
+      npt_context_lookup_slow_locked(ctx, id, &host_ptr, &actual);
+      mtx_unlock(&ctx->object_mutex);
+   }
+   if (host_ptr && ce) {
       ce->id = id;
       ce->host_ptr = host_ptr;
       ce->type = (uint32_t)actual;
    }
-   if (npt_profile_enabled()) {
+   if (unlikely(npt_profile_enabled())) {
       /* cmd_type=0: per-method attribution happens at the ring loop. */
       npt_profile_record_lookup(npt_profile_now_ns() - prof_t0,
-                                !obj || !npt_object_type_is_compatible(
-                                          actual, expected),
+                                !host_ptr || !npt_object_type_is_compatible(
+                                               actual, expected),
                                 0);
    }
 
-   if (likely(obj && npt_object_type_is_compatible(actual, expected)))
+   if (likely(host_ptr && npt_object_type_is_compatible(actual, expected)))
       return host_ptr;
 
    /* IUNKNOWN lookups are permissive: COM_RELEASE doesn't deref by type
     * and can legitimately race a Create that would register the id. */
    const bool permissive = (expected == NPT_OBJECT_TYPE_IUNKNOWN);
-   if (obj) {
+   if (host_ptr) {
       npt_log("object table: id 0x%016" PRIx64 " type mismatch "
               "(expected %u, registered %u)", id,
               (unsigned)expected, (unsigned)actual);
    } else if (!permissive) {
       bool is_null = false;
-      if (ctx->null_ids) {
+      if (unlikely(ctx->null_ids &&
+                   atomic_load_explicit(&ctx->null_ids_count,
+                                        memory_order_relaxed) != 0u)) {
          mtx_lock(&ctx->object_mutex);
          is_null = _mesa_hash_table_search(ctx->null_ids, &id) != NULL;
          mtx_unlock(&ctx->object_mutex);
@@ -419,20 +823,26 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
    /* Permissive: stray RELEASE on an unregistered id (e.g. racing a
     * host-failed QI) is silent; the guest-side wrapper dtor emits
     * COM_RELEASE unconditionally. */
-   void *obj = npt_context_lookup_object(ctx, NULL, guest_id,
-                                         NPT_OBJECT_TYPE_IUNKNOWN);
+   npt_object_type actual_type = 0;
+   void *obj = npt_context_lookup_object_cached(ctx, NULL, guest_id,
+                                                NPT_OBJECT_TYPE_IUNKNOWN,
+                                                &actual_type);
+   (void)actual_type;
 
    /* Order: feedback_unregister BEFORE IUnknown::Release, otherwise a
     * between-commands poll could call GetData / GetCompletedValue on
     * a freed pointer. */
-   if (npt_diag_was_missed(guest_id))
+   if (unlikely(npt_diag_was_missed(guest_id)))
       npt_log("diag: COM_RELEASE of id 0x%016" PRIx64 " that a lookup missed", guest_id);
-   if (ctx->null_ids) {
+   if (unlikely(ctx->null_ids &&
+                atomic_load_explicit(&ctx->null_ids_count,
+                                     memory_order_relaxed) != 0u)) {
       mtx_lock(&ctx->object_mutex);
       struct hash_entry *ne = _mesa_hash_table_search(ctx->null_ids, &guest_id);
       if (ne) {
          void *k = (void *)ne->key;
          _mesa_hash_table_remove(ctx->null_ids, ne);
+         atomic_fetch_sub_explicit(&ctx->null_ids_count, 1u, memory_order_relaxed);
          free(k);
       }
       mtx_unlock(&ctx->object_mutex);
@@ -444,6 +854,19 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
       return;
 
    npt_feedback_forget_orphan_signals(ctx, obj);
+   if (unlikely(atomic_load_explicit(&ctx->shared_handles_count,
+                                     memory_order_relaxed) != 0u) &&
+       (npt_object_type_has_ancestor(actual_type, NPT_OBJECT_TYPE_ID3D11RESOURCE) ||
+        npt_object_type_has_ancestor(actual_type, NPT_OBJECT_TYPE_IDXGIRESOURCE)))
+      npt_shared_handles_on_release_object(ctx, obj);
+   if (unlikely(npt_object_type_has_ancestor(actual_type, NPT_OBJECT_TYPE_ID3D11DEVICE)))
+      npt_staging_pool_flush_device(ctx, obj);
+   if ((actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D ||
+        actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1) &&
+       npt_staging_pool_try_recycle(ctx, guest_id, obj, actual_type)) {
+      npt_heap12_on_release_object(ctx, guest_id);
+      return;
+   }
    npt_com_release(obj);
 
    /* Only after the host library dropped the heap, and with it the
@@ -508,12 +931,23 @@ npt_cs_handle_lookup(struct npt_dispatch_context *dispatch,
 {
    if (!id)
       return NULL;
+   struct npt_cs_decoder *dec = dispatch->decoder;
+   if (likely(dec && id == dec->last_self_id &&
+              npt_object_type_is_compatible((npt_object_type)dec->last_self_type, type)))
+      return dec->last_self_ptr;
+
    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
    bool miss = false;
-   void *obj = npt_context_lookup_object_impl(ctx, dispatch->decoder, id,
-                                              type, &miss);
+   void *obj = npt_context_lookup_object_impl(ctx, dec, id, type, &miss);
    if (miss)
-      npt_cs_decoder_note_handle_miss(dispatch->decoder);
+      npt_cs_decoder_note_handle_miss(dec);
+   else if (obj && dec &&
+            (!dec->last_self_id ||
+             npt_object_type_has_ancestor(type, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT))) {
+      dec->last_self_id = id;
+      dec->last_self_ptr = obj;
+      dec->last_self_type = (uint32_t)dec->lookup_cache[npt_lookup_cache_slot(id)].type;
+   }
    return obj;
 }
 
@@ -533,14 +967,19 @@ npt_cs_handle_register_guest_id(struct npt_dispatch_context *dispatch,
          if (key) {
             *key = guest_id;
             mtx_lock(&ctx->object_mutex);
-            if (!_mesa_hash_table_search(ctx->null_ids, key)) _mesa_hash_table_insert(ctx->null_ids, key, NULL);
-            else free(key);
+            if (!_mesa_hash_table_search(ctx->null_ids, key)) {
+               _mesa_hash_table_insert(ctx->null_ids, key, NULL);
+               atomic_fetch_add_explicit(&ctx->null_ids_count, 1u,
+                                         memory_order_relaxed);
+            } else {
+               free(key);
+            }
             mtx_unlock(&ctx->object_mutex);
          }
       }
       return;
    }
-   if (npt_diag_was_missed(guest_id))
+   if (unlikely(npt_diag_was_missed(guest_id)))
       npt_log("object table: id 0x%016" PRIx64 " (type %u) registered AFTER a lookup missed it (ordering race)",
               guest_id, (unsigned)type);
    npt_context_register_object(ctx, guest_id, obj, type);
@@ -590,6 +1029,9 @@ npt_context_create(uint32_t ctx_id,
    ctx->resource_table = _mesa_hash_table_create(NULL, hash_uint32, equal_uint32);
    if (!ctx->resource_table)
       goto err_resource_table;
+
+   mtx_init(&ctx->sync_maps.mutex, mtx_plain);
+   npt_staging_pool_init(ctx);
 
    if (mtx_init(&ctx->pending_blob_mutex, mtx_plain) != thrd_success)
       goto err_pending_blob_mutex;
@@ -643,6 +1085,12 @@ npt_context_create(uint32_t ctx_id,
 err_decoder:
    npt_cs_encoder_fini(&ctx->encoder);
 err_encoder:
+   if (ctx->null_ids) {
+      hash_table_foreach(ctx->null_ids, ne) {
+         free((void *)ne->key);
+      }
+      _mesa_hash_table_destroy(ctx->null_ids, NULL);
+   }
    _mesa_hash_table_destroy(ctx->object_table, NULL);
 err_object_table:
    mtx_destroy(&ctx->object_mutex);
@@ -659,6 +1107,8 @@ err_heap_import_mutex:
 err_pending_blob_table:
    mtx_destroy(&ctx->pending_blob_mutex);
 err_pending_blob_mutex:
+   npt_staging_pool_fini(ctx);
+   mtx_destroy(&ctx->sync_maps.mutex);
    _mesa_hash_table_destroy(ctx->resource_table, NULL);
 err_resource_table:
    mtx_destroy(&ctx->resource_mutex);
@@ -705,6 +1155,17 @@ npt_context_destroy(struct npt_context *ctx)
 
    /* Guests are expected to release every COM object before context
     * teardown.  Free any straggler entries to plug a guest leak. */
+   for (uint32_t i = 0; i < NPT_FAST_OBJ_MAX_CHUNKS; i++) {
+      struct npt_fast_obj_slot *chunk =
+         atomic_load_explicit(&ctx->fast_obj_chunks[i], memory_order_relaxed);
+      free(chunk);
+   }
+   if (ctx->null_ids) {
+      hash_table_foreach(ctx->null_ids, ne) {
+         free((void *)ne->key);
+      }
+      _mesa_hash_table_destroy(ctx->null_ids, NULL);
+   }
    hash_table_foreach(ctx->object_table, entry) {
       free(entry->data);
    }
@@ -716,19 +1177,46 @@ npt_context_destroy(struct npt_context *ctx)
    npt_cs_decoder_fini(&ctx->decoder);
    npt_cs_encoder_fini(&ctx->encoder);
 
+   npt_staging_pool_fini(ctx);
+
    /* Before the resource table goes away, so a zombie held up only by
     * the import table is not freed twice. */
    npt_heap12_context_fini(ctx);
    _mesa_hash_table_destroy(ctx->heap_import_table, NULL);
    mtx_destroy(&ctx->heap_import_mutex);
 
-   _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
+   for (uint32_t i = 0; i < ctx->sync_maps.count; i++) {
+      struct npt_sync_map_entry *e = &ctx->sync_maps.entries[i];
+      if (e->direct_shm_res) {
+         npt_context_unpin_resource(ctx, e->direct_shm_res);
+         e->direct_shm_res = NULL;
+      }
+   }
+
+   for (struct npt_resource_slab *slab = ctx->res_slabs; slab;) {
+      struct npt_resource_slab *next = slab->next;
+      for (uint32_t i = 0; i < NPT_RES_SLAB_SIZE; i++) {
+         struct npt_resource *r = &slab->items[i];
+         if ((uint32_t)atomic_load_explicit(&r->ref_state,
+                                            memory_order_relaxed) > 0u)
+            npt_resource_release_backing(r);
+      }
+      free(slab);
+      slab = next;
+   }
+   for (uint32_t i = 0; i < NPT_FAST_RES_MAX_CHUNKS; i++) {
+      struct npt_fast_res_slot *chunk =
+         atomic_load_explicit(&ctx->fast_res_chunks[i], memory_order_relaxed);
+      free(chunk);
+   }
+   _mesa_hash_table_destroy(ctx->resource_table, NULL);
    mtx_destroy(&ctx->resource_mutex);
 
    if (ctx->sync_maps.count)
       npt_log("context destroyed with %u sync map(s) still active",
               ctx->sync_maps.count);
    free(ctx->sync_maps.entries);
+   mtx_destroy(&ctx->sync_maps.mutex);
 
    npt_shared_handles_fini(ctx);
 
@@ -777,6 +1265,10 @@ npt_context_get_wait_ring_seqno(struct npt_context *ctx,
                                 uint64_t ring_id,
                                 uint32_t *out_seqno)
 {
+   if (likely(atomic_load_explicit(&ctx->wait_ring.id,
+                                   memory_order_acquire) != ring_id))
+      return false;
+
    bool wait_ring = false;
    mtx_lock(&ctx->wait_ring.mutex);
    if (ctx->wait_ring.id == ring_id) {
@@ -858,7 +1350,7 @@ npt_context_ring_monitor_thread(void *arg)
          mtx_lock(&ctx->ring_mutex);
          list_for_each_entry (struct npt_ring, ring, &ctx->rings, head) {
             if (ring->monitor)
-               npt_ring_set_status_bits(ring, NPT_RING_STATUS_ALIVE_BIT);
+               npt_ring_stamp_alive(ring);
          }
          mtx_unlock(&ctx->ring_mutex);
          ret = 0;
@@ -885,6 +1377,14 @@ npt_context_ring_monitor_thread(void *arg)
    }
 
    return ret;
+}
+
+void
+npt_context_on_ring_added_locked(struct npt_context *ctx)
+{
+   ctx->ring_count++;
+   if (ctx->ring_count > 1u)
+      atomic_store_explicit(&ctx->multi_ring_seen, true, memory_order_release);
 }
 
 bool
@@ -985,6 +1485,13 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
    if (npt_cs_decoder_get_fatal(dec))
       return false;
 
+   /* Sync object_gen once per command so multi-handle commands (e.g.
+    * SetShaderResources) avoid repeated atomic_load(object_gen), while nested
+    * EXECUTE_COMMAND_STREAM commands still re-sync per inner command. */
+   const bool prev_synced = dec->cache_synced_in_cmd;
+   npt_decoder_sync_gen(ctx, dec);
+   dec->cache_synced_in_cmd = true;
+
    const uint32_t group = (peek.cmd_type >> 24) & 0xFFu;
 
    if (group == 0) {
@@ -993,6 +1500,7 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
          npt_log("unhandled transport command: cmd_type=0x%08x",
                  peek.cmd_type);
          npt_cs_decoder_set_fatal(dec);
+         dec->cache_synced_in_cmd = prev_synced;
          return false;
       }
       /* A matched transport handler may still set fatal; the common
@@ -1005,6 +1513,7 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
       npt_event_unpin_dispatched(ctx);
    }
 
+   dec->cache_synced_in_cmd = prev_synced;
    return !npt_cs_decoder_get_fatal(dec);
 }
 
@@ -1115,6 +1624,36 @@ npt_context_pair_event_fence(struct npt_context *ctx,
    return true;
 }
 
+static bool
+npt_context_insert_resource_locked(struct npt_context *ctx,
+                                     struct npt_resource *res,
+                                     uint32_t res_gen)
+{
+   const uint32_t res_id = res->res_id;
+   if (res_id && (uint64_t)(res_id - 1u) < NPT_FAST_RES_MAX_ID) {
+      const uint32_t idx = res_id - 1u;
+      const uint32_t c = idx >> NPT_FAST_RES_CHUNK_SHIFT;
+      const uint32_t s = idx & (NPT_FAST_RES_CHUNK_SIZE - 1u);
+      struct npt_fast_res_slot *chunk =
+         atomic_load_explicit(&ctx->fast_res_chunks[c], memory_order_relaxed);
+      if (!chunk) {
+         chunk = calloc(NPT_FAST_RES_CHUNK_SIZE, sizeof(*chunk));
+         if (chunk)
+            atomic_store_explicit(&ctx->fast_res_chunks[c], chunk,
+                                  memory_order_release);
+      }
+      if (chunk) {
+         npt_fast_res_write_slot(&chunk[s], res, res_gen);
+         return true;
+      }
+      atomic_store_explicit(&ctx->fast_res_has_overflow, true, memory_order_release);
+   } else {
+      atomic_store_explicit(&ctx->fast_res_has_overflow, true, memory_order_release);
+   }
+   _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
+   return true;
+}
+
 bool
 npt_context_create_resource(struct npt_context *ctx,
                             uint32_t res_id,
@@ -1135,18 +1674,6 @@ npt_context_create_resource(struct npt_context *ctx,
          return false;
       }
 
-      struct npt_resource *res = calloc(1, sizeof(*res));
-      if (!res) {
-         munmap(data, blob_size);
-         close(fd);
-         return false;
-      }
-
-      res->res_id = res_id;
-      res->fd_type = VIRGL_RESOURCE_FD_SHM;
-      res->size = blob_size;
-      res->u.data = data;
-
 #ifdef __linux__
       /* Seal against shrink so the memfd can back a udmabuf for a D3D12
        * heap import.  Failure is not fatal: UDMABUF_CREATE then fails
@@ -1159,23 +1686,39 @@ npt_context_create_resource(struct npt_context *ctx,
 
       /* Ownership of the original fd leaves via out_blob, so keep a dup
        * for a later heap import to wrap. */
-      res->u.fd = dup(fd);
-      if (res->u.fd < 0)
+      int dup_fd = dup(fd);
+      if (dup_fd < 0)
          npt_log("create_resource: dup(fd) for res %u failed (errno %d); "
                  "heap imports will fall back", res_id, errno);
 
       mtx_lock(&ctx->resource_mutex);
-      if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
+      if (npt_context_get_resource_locked(ctx, res_id)) {
          mtx_unlock(&ctx->resource_mutex);
          npt_log("create_resource: duplicate res_id %u", res_id);
          munmap(data, blob_size);
-         if (res->u.fd >= 0)
-            close(res->u.fd);
+         if (dup_fd >= 0)
+            close(dup_fd);
          close(fd);
-         free(res);
          return false;
       }
-      _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
+      uint32_t gen = 0;
+      struct npt_resource *res = npt_resource_alloc_locked(ctx, &gen);
+      if (!res) {
+         mtx_unlock(&ctx->resource_mutex);
+         munmap(data, blob_size);
+         if (dup_fd >= 0)
+            close(dup_fd);
+         close(fd);
+         return false;
+      }
+      res->res_id = res_id;
+      res->fd_type = VIRGL_RESOURCE_FD_SHM;
+      res->size = blob_size;
+      res->u.data = data;
+      res->u.fd = dup_fd;
+      atomic_store_explicit(&res->ref_state, ((uint64_t)gen << 32) | 1ull,
+                            memory_order_release);
+      npt_context_insert_resource_locked(ctx, res, gen);
       mtx_unlock(&ctx->resource_mutex);
 
       /* CACHED, not WC: the host maps these pages write-back, so a WC
@@ -1201,8 +1744,11 @@ npt_context_create_resource(struct npt_context *ctx,
          _mesa_hash_table_remove(ctx->pending_blob_table, entry);
       mtx_unlock(&ctx->pending_blob_mutex);
 
-      if (!pb)
+      if (!pb) {
+         npt_log("create_resource: missing pending blob_id=0x%" PRIx64
+                 " res_id=%u", blob_id, res_id);
          return false;
+      }
 
       /* Record the binding in the resource table too, so a same-
        * context SHARED_OPEN_RES on this res_id resolves without an
@@ -1260,47 +1806,52 @@ npt_context_import_resource(struct npt_context *ctx,
                             int fd,
                             uint64_t size)
 {
-   struct npt_resource *res = calloc(1, sizeof(*res));
-   if (!res)
-      return false;
+   uint8_t *data = NULL;
 
-   res->res_id = res_id;
-   res->fd_type = fd_type;
-   res->size = size;
-
-   /* Defer fd ownership until the hash-table insert succeeds: on
+   /* Defer fd ownership until the table insert succeeds: on
     * duplicate-id rejection the caller still owns the original fd. */
    switch (fd_type) {
    case VIRGL_RESOURCE_FD_SHM:
-      res->u.data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-      if (res->u.data == MAP_FAILED) {
-         free(res);
+      data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (data == MAP_FAILED)
          return false;
-      }
       break;
    case VIRGL_RESOURCE_FD_DMABUF:
    case VIRGL_RESOURCE_FD_OPAQUE:
       break;
    default:
-      free(res);
       return false;
    }
 
    mtx_lock(&ctx->resource_mutex);
-   if (_mesa_hash_table_search(ctx->resource_table, &res->res_id)) {
+   if (npt_context_get_resource_locked(ctx, res_id)) {
       mtx_unlock(&ctx->resource_mutex);
       npt_log("import_resource: duplicate res_id %u", res_id);
-      if (fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data && res->u.data != MAP_FAILED)
-         munmap(res->u.data, size);
-      free(res);
+      if (fd_type == VIRGL_RESOURCE_FD_SHM && data)
+         munmap(data, size);
+      return false;
+   }
+
+   uint32_t gen = 0;
+   struct npt_resource *res = npt_resource_alloc_locked(ctx, &gen);
+   if (!res) {
+      mtx_unlock(&ctx->resource_mutex);
+      if (fd_type == VIRGL_RESOURCE_FD_SHM && data)
+         munmap(data, size);
       return false;
    }
 
    /* Take fd ownership.  For shm the mapping serves the data windows,
     * but the fd is kept as well: on hosts where shared textures ride
     * shm, SHARED_OPEN_RES re-exports it to the D3D library. */
+   res->res_id = res_id;
+   res->fd_type = fd_type;
+   res->size = size;
+   res->u.data = data;
    res->u.fd = fd;
-   _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
+   atomic_store_explicit(&res->ref_state, ((uint64_t)gen << 32) | 1ull,
+                         memory_order_release);
+   npt_context_insert_resource_locked(ctx, res, gen);
    mtx_unlock(&ctx->resource_mutex);
 
    return true;
@@ -1309,14 +1860,31 @@ npt_context_import_resource(struct npt_context *ctx,
 void
 npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
 {
-   /* Detach the hash entry first; the local `res` pointer survives as
+   /* Detach the table entry first; the local `res` pointer survives as
     * the stream-identity cookie for the ring scan below. */
    mtx_lock(&ctx->resource_mutex);
-   struct hash_entry *entry =
-      _mesa_hash_table_search(ctx->resource_table, &res_id);
-   struct npt_resource *res = entry ? entry->data : NULL;
-   if (entry)
-      _mesa_hash_table_remove(ctx->resource_table, entry);
+   struct npt_resource *res = NULL;
+   if (res_id && (uint64_t)(res_id - 1u) < NPT_FAST_RES_MAX_ID) {
+      const uint32_t idx = res_id - 1u;
+      struct npt_fast_res_slot *chunk =
+         atomic_load_explicit(&ctx->fast_res_chunks[idx >> NPT_FAST_RES_CHUNK_SHIFT],
+                              memory_order_relaxed);
+      if (chunk) {
+         struct npt_fast_res_slot *slot =
+            &chunk[idx & (NPT_FAST_RES_CHUNK_SIZE - 1u)];
+         res = atomic_load_explicit(&slot->res, memory_order_relaxed);
+         if (res)
+            npt_fast_res_write_slot(slot, NULL, 0u);
+      }
+   }
+   if (!res && atomic_load_explicit(&ctx->fast_res_has_overflow, memory_order_relaxed)) {
+      struct hash_entry *entry =
+         _mesa_hash_table_search(ctx->resource_table, &res_id);
+      if (entry) {
+         res = entry->data;
+         _mesa_hash_table_remove(ctx->resource_table, entry);
+      }
+   }
    mtx_unlock(&ctx->resource_mutex);
 
    if (!res)
@@ -1351,23 +1919,22 @@ npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
       npt_ring_destroy(ring);
    }
 
-   /* A live ID3D12Heap import still aliases this mapping, so munmapping
-    * it now is undefined under the host graphics driver, and a ring
-    * command may still be copying through it (an UNMAP the guest queued
-    * just before releasing the texture, then the shmem).  Park the
-    * detached entry as a zombie for the last pin to free. */
-   mtx_lock(&ctx->resource_mutex);
-   const uint32_t pins = res->pin_count;
-   if (pins > 0)
-      res->zombie = true;
-   mtx_unlock(&ctx->resource_mutex);
-
-   if (pins > 0) {
+   /* Drop the table's ref (1 -> 0 unless a heap import or ring command
+    * still holds a pin, in which case the last unpin completes the free). */
+   const uint64_t prev = atomic_fetch_sub_explicit(&res->ref_state, 1ull,
+                                                   memory_order_acq_rel);
+   const uint32_t old_refs = (uint32_t)prev;
+   assert(old_refs > 0u);
+   if (old_refs > 1u) {
       npt_log("destroy_resource: res %u still pinned by %u D3D12 heap "
               "import(s) or ring command(s); DEFERRING munmap (zombie)",
-              res_id, pins);
+              res_id, old_refs - 1u);
       return;
    }
 
-   npt_resource_free(res);
+   npt_resource_release_backing(res);
+   mtx_lock(&ctx->resource_mutex);
+   res->next_free = ctx->res_freelist;
+   ctx->res_freelist = res;
+   mtx_unlock(&ctx->resource_mutex);
 }

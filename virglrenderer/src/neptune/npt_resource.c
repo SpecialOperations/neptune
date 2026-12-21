@@ -17,6 +17,9 @@
 #include "npt_com.h"
 #include "npt_context.h"
 #include "npt_transport_defs.h"
+#include "npt_texture_copy.h"
+#include "npt_library.h"
+#include "npt_renderer.h"
 
 #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
 #include "neptune-protocol/npt_protocol_host_id3d12resource.h"
@@ -25,24 +28,25 @@
  * find which path the game's partial texture updates take. Off by default. */
 #include <stdio.h>
 #include <stdarg.h>
-static int npt_texupd_budget = -1;
 /* Obelisk test stats (NPT_TRACE_UNMAP=1): bytes copied by UNMAP per 5 s, split by map kind. */
 #include <time.h>
-static struct { int on; uint64_t t0, n[3], bytes[3], maxb[3]; } npt_unmap_stats = { -1 };
+static struct { uint64_t t0, n[3], bytes[3], maxb[3]; } npt_unmap_stats;
 
 static void
 npt_unmap_account(uint32_t access_flags, uint64_t bytes)
 {
-   if (npt_unmap_stats.on < 0)
-      npt_unmap_stats.on = getenv("NPT_TRACE_UNMAP") != NULL;
-   if (!npt_unmap_stats.on)
-      return;
    const int k = !access_flags ? 0 : (access_flags & NPT_MAP_ACCESS_DISCARD) ? 1 : 2;
    npt_unmap_stats.n[k]++;
    npt_unmap_stats.bytes[k] += bytes;
    if (bytes > npt_unmap_stats.maxb[k])
       npt_unmap_stats.maxb[k] = bytes;
+#ifdef __APPLE__
    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+   struct timespec ts;
+   const uint64_t now = clock_gettime(CLOCK_MONOTONIC, &ts) == 0
+      ? (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec : 0;
+#endif
    if (!npt_unmap_stats.t0)
       npt_unmap_stats.t0 = now;
    if (now - npt_unmap_stats.t0 >= 5000000000ull) {
@@ -58,15 +62,10 @@ npt_unmap_account(uint32_t access_flags, uint64_t bytes)
    }
 }
 
-
 static void
 npt_trace_tex(void *resource, const char *fmt, ...)
 {
-   if (npt_texupd_budget < 0) {
-      const char *e = getenv("NPT_TRACE_TEXUPD");
-      npt_texupd_budget = e ? atoi(e) : 0;
-   }
-   if (!npt_texupd_budget || !resource)
+   if (npt_trace_texupd_budget <= 0 || !resource)
       return;
    PFN_ID3D11Resource_GetType get_type =
       NPT_COM_VTBL_FUNC(PFN_ID3D11Resource_GetType, npt_com_vtable(resource), NPT_VTBL_ID3D11Resource_GetType);
@@ -84,7 +83,7 @@ npt_trace_tex(void *resource, const char *fmt, ...)
    va_start(ap, fmt);
    vsnprintf(msg, sizeof(msg), fmt, ap);
    va_end(ap);
-   npt_texupd_budget--;
+   npt_trace_texupd_budget--;
    fprintf(stderr, "texupd: tex %p %ux%u fmt %u mips %u arr %u usage %u bind 0x%x cpu 0x%x: %s\n", resource,
            d.Width, d.Height, (unsigned)d.Format, d.MipLevels, d.ArraySize, (unsigned)d.Usage, d.BindFlags,
            d.CPUAccessFlags, msg);
@@ -92,6 +91,7 @@ npt_trace_tex(void *resource, const char *fmt, ...)
 
 void
 npt_resource_update(struct npt_context *ctx,
+                    struct npt_cs_decoder *dec,
                     uint64_t resource_id, uint32_t subresource,
                     uint32_t row_pitch, uint32_t depth_pitch,
                     UNUSED uint32_t byte_size,
@@ -102,8 +102,9 @@ npt_resource_update(struct npt_context *ctx,
 {
    /* Recover the device and immediate context from the resource.
     * Both calls add refs that we release after UpdateSubresource. */
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
    if (!resource) {
       npt_log("resource_update: NULL resource");
       return;
@@ -116,7 +117,7 @@ npt_resource_update(struct npt_context *ctx,
     * shape. WriteToSubresource requires the resource to be mapped, and the
     * guest's no-pointer Map is local bookkeeping that never reaches the host,
     * so the bracket has to be applied here. */
-   if (npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D12RESOURCE)) {
+   if (npt_context_type_is(res_type, NPT_OBJECT_TYPE_ID3D12RESOURCE)) {
       PFN_ID3D12Resource_WriteToSubresource wts12 =
          NPT_COM_VTBL_FUNC(PFN_ID3D12Resource_WriteToSubresource,
                            npt_com_vtable(resource),
@@ -194,8 +195,9 @@ npt_resource_update(struct npt_context *ctx,
       NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
                         npt_com_vtable(imm_ctx),
                         NPT_VTBL_ID3D11DeviceContext_UpdateSubresource);
-   npt_trace_tex(resource, "update sub %u box %s %u,%u-%u,%u pitch %u bytes %u", subresource, has_box ? "yes" : "no",
-                 box_left, box_top, box_right, box_bottom, row_pitch, byte_size);
+   if (unlikely(npt_trace_texupd_budget > 0))
+      npt_trace_tex(resource, "update sub %u box %s %u,%u-%u,%u pitch %u bytes %u", subresource, has_box ? "yes" : "no",
+                    box_left, box_top, box_right, box_bottom, row_pitch, byte_size);
    update(imm_ctx, resource, subresource, box_arg, payload,
           row_pitch, depth_pitch);
 
@@ -211,13 +213,14 @@ npt_resource_update(struct npt_context *ctx,
  * is would call the wrong method and report nothing.  The field still
  * selects -- a resource registered under no precise type answers to either
  * family -- and the object table only vetoes a definite contradiction. */
-static bool
-npt_resource_family_matches(struct npt_context *ctx, uint64_t resource_id,
-                            uint64_t context_id, const char *what)
+static inline bool
+npt_resource_family_matches_type(npt_object_type actual_type,
+                                 uint64_t resource_id,
+                                 uint64_t context_id, const char *what)
 {
    const npt_object_type want = context_id ? NPT_OBJECT_TYPE_ID3D11RESOURCE
                                            : NPT_OBJECT_TYPE_ID3D12RESOURCE;
-   if (npt_context_object_is(ctx, resource_id, want))
+   if (likely(npt_context_type_is(actual_type, want)))
       return true;
 
    npt_log("%s: resource 0x%" PRIx64 " is not a D3D%s resource "
@@ -286,6 +289,7 @@ npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
 
 HRESULT
 npt_resource_map(struct npt_context *ctx,
+                 struct npt_cs_decoder *dec,
                  uint64_t context_id, uint64_t resource_id,
                  uint32_t subresource, uint32_t access_flags,
                  uint32_t api_map_flags,
@@ -302,14 +306,15 @@ npt_resource_map(struct npt_context *ctx,
    *out_depth_pitch = 0;
    *out_mapped_size = 0;
 
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
    if (!resource) {
       npt_log("map_resource: NULL resource");
       return NPT_E_FAIL;
    }
-   if (!npt_resource_family_matches(ctx, resource_id, context_id,
-                                    "map_resource"))
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "map_resource"))
       return NPT_E_INVALIDARG;
 
    if (!shmem_res) {
@@ -356,11 +361,80 @@ npt_resource_map(struct npt_context *ctx,
       }
       mapped.pData = pData;
    } else {
-      void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
-                                                NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      void *imm_ctx = npt_context_lookup_object_cached(
+         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
       if (!imm_ctx) {
          npt_log("map_resource: NULL immediate context");
          return NPT_E_FAIL;
+      }
+
+      /* Direct SHM import aliases guest memory without staging copies, so
+       * restrict it strictly to ID3D11Buffer objects backed by dedicated
+       * persistent SHM (never transient reusable map_pool slots or READ maps). */
+      struct npt_d3d_library *lib = npt_renderer_get_library();
+      if (lib && lib->backend == NPT_BACKEND_DXMT && lib->pfn_buffer_import_shm &&
+          npt_context_type_is(res_type, NPT_OBJECT_TYPE_ID3D11BUFFER) &&
+          !mip_height && !mip_depth &&
+          (access_flags & NPT_MAP_ACCESS_PERSISTENT) != 0 &&
+          !(access_flags & NPT_MAP_ACCESS_READ) &&
+          api_map_flags == 0 &&
+          shmem_res->fd_type == VIRGL_RESOURCE_FD_SHM && shmem_res->u.fd >= 0 &&
+          !npt_disable_direct_map_pool) {
+         uint64_t direct_sz = byte_size ? byte_size : shmem_res->size - shmem_offset;
+         if (direct_sz > shmem_res->size - shmem_offset)
+            direct_sz = shmem_res->size - shmem_offset;
+         struct npt_resource *pinned_shm =
+            npt_context_pin_shm_resource(ctx, shmem_res_id);
+         if (pinned_shm) {
+            ID3D11Device *dev11 = NULL;
+            PFN_ID3D11DeviceChild_GetDevice get_dev11 = NPT_COM_VTBL_FUNC(
+               PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(resource),
+               NPT_VTBL_ID3D11DeviceChild_GetDevice);
+            if (get_dev11)
+               get_dev11(resource, &dev11);
+            if (dev11) {
+               HRESULT dhr = lib->pfn_buffer_import_shm(
+                  dev11, resource, pinned_shm->u.fd, shmem_offset, direct_sz);
+               npt_com_release(dev11);
+               if (!NPT_FAILED(dhr)) {
+                  struct npt_resource *old_shm_res = NULL;
+                  mtx_lock(&ctx->sync_maps.mutex);
+                  struct npt_sync_map_entry *entry =
+                     npt_sync_map_find(ctx, resource_id, subresource);
+                  if (entry) {
+                     old_shm_res = entry->direct_shm_res;
+                     entry->direct_shm_res = NULL;
+                  } else {
+                     entry = npt_sync_map_add(ctx);
+                  }
+                  if (!entry) {
+                     mtx_unlock(&ctx->sync_maps.mutex);
+                     if (old_shm_res)
+                        npt_context_unpin_resource(ctx, old_shm_res);
+                     npt_context_unpin_resource(ctx, pinned_shm);
+                     return NPT_E_OUTOFMEMORY;
+                  }
+                  *entry = (struct npt_sync_map_entry){
+                     .resource_id    = resource_id,
+                     .subresource    = subresource,
+                     .access_flags   = access_flags,
+                     .mapped_data    = NULL,
+                     .mapped_size    = (uint32_t)direct_sz,
+                     .persistent     = false,
+                     .direct_shm     = true,
+                     .direct_shm_res = pinned_shm,
+                  };
+                  mtx_unlock(&ctx->sync_maps.mutex);
+                  if (old_shm_res)
+                     npt_context_unpin_resource(ctx, old_shm_res);
+                  *out_row_pitch = (uint32_t)direct_sz;
+                  *out_depth_pitch = (uint32_t)direct_sz;
+                  *out_mapped_size = (uint32_t)direct_sz;
+                  return dhr;
+               }
+            }
+            npt_context_unpin_resource(ctx, pinned_shm);
+         }
       }
 
       D3D11_MAP d3d11_map_type = npt_access_flags_to_d3d11_map(access_flags);
@@ -403,11 +477,13 @@ npt_resource_map(struct npt_context *ctx,
     * its atlas into a CPU-write staging texture, maps it with MAP_WRITE, adds glyphs and uploads the whole mapped
     * image; with an empty slot each upload erased the older glyphs (text disappearing, run 20261003T025108). */
    const bool keep_contents = context_id && (access_flags & NPT_MAP_ACCESS_WRITE) &&
-                              !(access_flags & NPT_MAP_ACCESS_DISCARD);
+                              !(access_flags & (NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_SKIP_READBACK));
    if ((access_flags & NPT_MAP_ACCESS_READ) || keep_contents)
       memcpy((uint8_t *)shmem_res->u.data + shmem_offset, mapped.pData,
              mapped_size);
 
+   struct npt_resource *old_shm_res = NULL;
+   mtx_lock(&ctx->sync_maps.mutex);
    struct npt_sync_map_entry *entry =
       npt_sync_map_find(ctx, resource_id, subresource);
    if (entry) {
@@ -415,9 +491,12 @@ npt_resource_map(struct npt_context *ctx,
        * this indicates guest state drift; replace the stale entry. */
       npt_log("map_resource: resource 0x%" PRIx64 " sub %u already "
               "mapped, replacing stale entry", resource_id, subresource);
+      old_shm_res = entry->direct_shm_res;
+      entry->direct_shm_res = NULL;
    } else {
       entry = npt_sync_map_add(ctx);
       if (!entry) {
+         mtx_unlock(&ctx->sync_maps.mutex);
          npt_log("map_resource: sync map table OOM");
          return NPT_E_OUTOFMEMORY;
       }
@@ -430,8 +509,11 @@ npt_resource_map(struct npt_context *ctx,
       .mapped_size  = mapped_size,
       .persistent   = !!(access_flags & NPT_MAP_ACCESS_PERSISTENT),
    };
+   mtx_unlock(&ctx->sync_maps.mutex);
+   if (old_shm_res)
+      npt_context_unpin_resource(ctx, old_shm_res);
 
-   if (context_id)
+   if (unlikely(npt_trace_texupd_budget > 0) && context_id)
       npt_trace_tex(resource, "sync map sub %u access 0x%x rowpitch %u size %u slot_off %u", subresource,
                     access_flags, mapped.RowPitch, mapped_size, shmem_offset);
    *out_row_pitch = mapped.RowPitch;
@@ -442,6 +524,7 @@ npt_resource_map(struct npt_context *ctx,
 
 HRESULT
 npt_resource_unmap(struct npt_context *ctx,
+                   struct npt_cs_decoder *dec,
                    uint64_t context_id, uint64_t resource_id,
                    uint32_t subresource,
                    struct npt_resource *shmem_res, uint32_t shmem_res_id,
@@ -450,14 +533,15 @@ npt_resource_unmap(struct npt_context *ctx,
                    uint64_t written_range_begin,
                    uint64_t written_range_end)
 {
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
    if (!resource) {
       npt_log("unmap_resource: NULL resource");
       return NPT_E_FAIL;
    }
-   if (!npt_resource_family_matches(ctx, resource_id, context_id,
-                                    "unmap_resource"))
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "unmap_resource"))
       return NPT_E_INVALIDARG;
 
    if (!shmem_res) {
@@ -475,7 +559,7 @@ npt_resource_unmap(struct npt_context *ctx,
    }
    const uint8_t *slot_src =
       (const uint8_t *)shmem_res->u.data + shmem_offset;
-   if (context_id)
+   if (unlikely(npt_trace_texupd_budget > 0) && context_id)
       npt_trace_tex(resource, "unmap sub %u access 0x%x bytes %llu slot_off %u", subresource, access_flags,
                     (unsigned long long)byte_size, shmem_offset);
 
@@ -487,8 +571,8 @@ npt_resource_unmap(struct npt_context *ctx,
          return NPT_E_FAIL;
       }
 
-      void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
-                                                 NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      void *imm_ctx = npt_context_lookup_object_cached(
+         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
       if (!imm_ctx) {
          npt_log("unmap_resource: NULL immediate context");
          return NPT_E_FAIL;
@@ -519,16 +603,33 @@ npt_resource_unmap(struct npt_context *ctx,
          uint64_t bound = byte_size;
          if ((uint64_t)shmem_offset + bound > shmem_res->size)
             bound = shmem_res->size - shmem_offset;
-         /* Obelisk: a D3D11 rename replay may name the byte range the guest needs shipped (deferred dynamic
-          * vertex/index buffers); only that range is copied, at the same offset. 0/0 means the whole slot. */
-         uint64_t from = 0;
-         if (written_range_end > written_range_begin && written_range_begin != NPT_MAP_RANGE_NULL) {
-            from = written_range_begin < bound ? written_range_begin : bound;
-            if (written_range_end < bound)
-               bound = written_range_end;
+         if (access_flags & NPT_MAP_ACCESS_TEXTURE_PITCH) {
+            const uint32_t guest_rp = (uint32_t)(written_range_begin & 0xffffffffu);
+            const uint32_t guest_dp = (uint32_t)(written_range_begin >> 32);
+            const uint32_t rows = (uint32_t)(written_range_end & 0xffffffffu);
+            const uint32_t depth = (uint32_t)(written_range_end >> 32);
+            const bool is_1d_or_2d =
+               res_type == NPT_OBJECT_TYPE_ID3D11TEXTURE1D ||
+               res_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D ||
+               res_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1;
+            const uint64_t copied = npt_copy_texture_pitch_unmap(
+               mapped.pData, mapped.RowPitch, mapped.DepthPitch,
+               slot_src, bound, guest_rp, guest_dp, rows, depth, is_1d_or_2d);
+            if (unlikely(npt_trace_unmap_enabled))
+               npt_unmap_account(access_flags, copied);
+         } else {
+            /* Obelisk: a D3D11 rename replay may name the byte range the guest needs shipped (deferred dynamic
+             * vertex/index buffers); only that range is copied, at the same offset. 0/0 means the whole slot. */
+            uint64_t from = 0;
+            if (written_range_end > written_range_begin && written_range_begin != NPT_MAP_RANGE_NULL) {
+               from = written_range_begin < bound ? written_range_begin : bound;
+               if (written_range_end < bound)
+                  bound = written_range_end;
+            }
+            memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
+            if (unlikely(npt_trace_unmap_enabled))
+               npt_unmap_account(access_flags, bound - from);
          }
-         memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
-         npt_unmap_account(access_flags, bound - from);
       }
 
       unmap_fn(imm_ctx, resource, subresource);
@@ -536,29 +637,46 @@ npt_resource_unmap(struct npt_context *ctx,
    }
 
    /* Paired with a prior MAP_RESOURCE. */
+   mtx_lock(&ctx->sync_maps.mutex);
    struct npt_sync_map_entry *entry =
       npt_sync_map_find(ctx, resource_id, subresource);
    if (!entry) {
+      mtx_unlock(&ctx->sync_maps.mutex);
       npt_log("unmap_resource: resource 0x%" PRIx64 " sub %u not mapped",
               resource_id, subresource);
       return NPT_E_FAIL;
    }
 
    if (entry->persistent) {
+      mtx_unlock(&ctx->sync_maps.mutex);
       npt_log("unmap_resource: resource 0x%" PRIx64 " is persistent, "
               "ignoring unmap", resource_id);
       return NPT_E_FAIL;
    }
 
-   if (entry->access_flags & NPT_MAP_ACCESS_WRITE) {
+   if (entry->direct_shm) {
+      struct npt_resource *direct_res = entry->direct_shm_res;
+      entry->direct_shm_res = NULL;
+      npt_sync_map_remove(ctx, entry);
+      mtx_unlock(&ctx->sync_maps.mutex);
+      if (direct_res)
+         npt_context_unpin_resource(ctx, direct_res);
+      return NPT_S_OK;
+   }
+
+   const struct npt_sync_map_entry saved = *entry;
+   mtx_unlock(&ctx->sync_maps.mutex);
+
+   if (saved.access_flags & NPT_MAP_ACCESS_WRITE) {
       /* MIN(guest byte_size, recorded mapped_size) so we don't
        * overrun the D3D region with stale/padded SHM bytes.  0 means
        * "use the full mapped_size". */
-      uint64_t bound = byte_size ? byte_size : entry->mapped_size;
-      if (bound > entry->mapped_size)
-         bound = entry->mapped_size;
-      memcpy(entry->mapped_data, slot_src, (size_t)bound);
-      npt_unmap_account(0, bound);
+      uint64_t bound = byte_size ? byte_size : saved.mapped_size;
+      if (bound > saved.mapped_size)
+         bound = saved.mapped_size;
+      memcpy(saved.mapped_data, slot_src, (size_t)bound);
+      if (unlikely(npt_trace_unmap_enabled))
+         npt_unmap_account(0, bound);
    }
 
    if (!context_id) {
@@ -578,24 +696,465 @@ npt_resource_unmap(struct npt_context *ctx,
          return NPT_E_FAIL;
       }
       unmap12(resource, subresource, wr);
+   } else {
+      void *imm_ctx = npt_context_lookup_object_cached(
+         ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+      if (!imm_ctx) {
+         npt_log("unmap_resource: NULL immediate context");
+         return NPT_E_FAIL;
+      }
 
-      npt_sync_map_remove(ctx, entry);
-      return NPT_S_OK;
+      PFN_ID3D11DeviceContext_Unmap unmap_fn =
+         NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_Unmap,
+                           npt_com_vtable(imm_ctx),
+                           NPT_VTBL_ID3D11DeviceContext_Unmap);
+      unmap_fn(imm_ctx, resource, subresource);
    }
 
-   void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
-                                              NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
-   if (!imm_ctx) {
-      npt_log("unmap_resource: NULL immediate context");
+   mtx_lock(&ctx->sync_maps.mutex);
+   struct npt_sync_map_entry *cur =
+      npt_sync_map_find(ctx, resource_id, subresource);
+   if (cur)
+      npt_sync_map_remove(ctx, cur);
+   mtx_unlock(&ctx->sync_maps.mutex);
+   return NPT_S_OK;
+}
+
+HRESULT
+npt_resource_unmap_batch(struct npt_context *ctx,
+                         struct npt_cs_decoder *dec,
+                         uint64_t context_id, uint64_t resource_id,
+                         uint32_t subresource, uint32_t access_flags,
+                         const struct npt_unmap_batch_item *items,
+                         uint32_t count)
+{
+   if (!count || !context_id || !access_flags)
+      return NPT_E_INVALIDARG;
+
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
+   if (!resource)
+      return NPT_E_FAIL;
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "unmap_resource_batch"))
+      return NPT_E_INVALIDARG;
+
+   void *imm_ctx = npt_context_lookup_object_cached(
+      ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+   if (!imm_ctx)
+      return NPT_E_FAIL;
+
+   D3D11_MAP d3d11_map_type = npt_access_flags_to_d3d11_map(access_flags);
+   PFN_ID3D11DeviceContext_Map map_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Map, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Map);
+   PFN_ID3D11DeviceContext_Unmap unmap_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Unmap, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Unmap);
+
+   D3D11_MAPPED_SUBRESOURCE mapped;
+   memset(&mapped, 0, sizeof(mapped));
+   HRESULT hr = map_fn(imm_ctx, resource, subresource, d3d11_map_type, 0, &mapped);
+   if (NPT_FAILED(hr))
+      return NPT_E_FAIL;
+
+   if ((access_flags & NPT_MAP_ACCESS_WRITE) && mapped.pData) {
+      for (uint32_t i = 0; i < count; i++) {
+         const struct npt_unmap_batch_item *it = &items[i];
+         if (!it->shmem_res || (uint64_t)it->shmem_offset + it->byte_size > it->shmem_res->size)
+            continue;
+         const uint8_t *slot_src = (const uint8_t *)it->shmem_res->u.data + it->shmem_offset;
+         uint64_t bound = it->byte_size;
+         if ((uint64_t)it->shmem_offset + bound > it->shmem_res->size)
+            bound = it->shmem_res->size - it->shmem_offset;
+         uint64_t from = 0;
+         if (it->written_range_end > it->written_range_begin &&
+             it->written_range_begin != NPT_MAP_RANGE_NULL) {
+            from = it->written_range_begin < bound ? it->written_range_begin : bound;
+            if (it->written_range_end < bound)
+               bound = it->written_range_end;
+         }
+         memcpy((uint8_t *)mapped.pData + from, slot_src + from, (size_t)(bound - from));
+         if (unlikely(npt_trace_unmap_enabled))
+            npt_unmap_account(access_flags, bound - from);
+      }
+   }
+
+   unmap_fn(imm_ctx, resource, subresource);
+   return NPT_S_OK;
+}
+
+HRESULT
+npt_resource_inline_write(struct npt_context *ctx,
+                          struct npt_cs_decoder *dec,
+                          uint64_t context_id, uint64_t resource_id,
+                          uint32_t subresource, uint32_t byte_size,
+                          uint32_t access_flags, const void *data)
+{
+   if (!context_id || !resource_id || !data || !byte_size ||
+       byte_size > NPT_INLINE_WRITE_MAX_BYTES)
+      return NPT_E_INVALIDARG;
+
+   npt_object_type res_type = 0;
+   void *resource = npt_context_lookup_object_cached(
+      ctx, dec, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &res_type);
+   if (!resource)
+      return NPT_E_FAIL;
+   if (!npt_resource_family_matches_type(res_type, resource_id, context_id,
+                                         "inline_write_resource"))
+      return NPT_E_INVALIDARG;
+
+   void *imm_ctx = npt_context_lookup_object_cached(
+      ctx, dec, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, NULL);
+   if (!imm_ctx)
+      return NPT_E_FAIL;
+
+   D3D11_MAP d3d11_map_type = npt_access_flags_to_d3d11_map(
+      access_flags ? access_flags : (NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_DISCARD));
+
+   PFN_ID3D11DeviceContext_Map map_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Map, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Map);
+   PFN_ID3D11DeviceContext_Unmap unmap_fn = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceContext_Unmap, npt_com_vtable(imm_ctx),
+      NPT_VTBL_ID3D11DeviceContext_Unmap);
+
+   D3D11_MAPPED_SUBRESOURCE mapped;
+   memset(&mapped, 0, sizeof(mapped));
+   HRESULT hr = map_fn(imm_ctx, resource, subresource, d3d11_map_type, 0, &mapped);
+   if (NPT_FAILED(hr)) {
+      npt_log("inline_write: Map failed 0x%08x", hr);
       return NPT_E_FAIL;
    }
 
-   PFN_ID3D11DeviceContext_Unmap unmap_fn =
-      NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_Unmap,
-                        npt_com_vtable(imm_ctx),
-                        NPT_VTBL_ID3D11DeviceContext_Unmap);
-   unmap_fn(imm_ctx, resource, subresource);
+   if (mapped.pData)
+      memcpy(mapped.pData, data, byte_size);
 
-   npt_sync_map_remove(ctx, entry);
+   unmap_fn(imm_ctx, resource, subresource);
    return NPT_S_OK;
+}
+
+static uint64_t
+npt_staging_now_ns(void)
+{
+#if defined(__APPLE__)
+   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts))
+      return 0;
+   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static void *
+npt_com_canonical_unk(void *obj)
+{
+   if (!obj)
+      return NULL;
+   void *unk = NULL;
+   if (NPT_FAILED(npt_com_query_interface(obj, &NPT_IID_IUnknown, &unk)) || !unk)
+      return obj;
+   npt_com_release(unk);
+   return unk;
+}
+
+static uint64_t
+npt_staging_est_bytes(uint32_t width, uint32_t height, uint32_t mip_levels,
+                      uint32_t array_size, DXGI_FORMAT fmt)
+{
+   uint32_t bpp = 4u;
+   switch ((int)fmt) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+   case DXGI_FORMAT_R32G32B32A32_UINT:     case DXGI_FORMAT_R32G32B32A32_SINT:
+      bpp = 16u; break;
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+   case DXGI_FORMAT_R16G16B16A16_UNORM:    case DXGI_FORMAT_R16G16B16A16_UINT:
+   case DXGI_FORMAT_R16G16B16A16_SNORM:    case DXGI_FORMAT_R16G16B16A16_SINT:
+   case DXGI_FORMAT_R32G32_TYPELESS:       case DXGI_FORMAT_R32G32_FLOAT:
+   case DXGI_FORMAT_R32G32_UINT:           case DXGI_FORMAT_R32G32_SINT:
+      bpp = 8u; break;
+   case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM:
+   case DXGI_FORMAT_R8_UINT:     case DXGI_FORMAT_R8_SNORM:
+   case DXGI_FORMAT_R8_SINT:     case DXGI_FORMAT_A8_UNORM:
+   case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+   case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+      bpp = 1u; break;
+   case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM:
+   case DXGI_FORMAT_R16_UINT:     case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT:
+   case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT:
+   case DXGI_FORMAT_B5G6R5_UNORM: case DXGI_FORMAT_B5G5R5A1_UNORM:
+   case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+   case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+   case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+   case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+   case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+      bpp = 2u; break;
+   default: break;
+   }
+   uint64_t base = (uint64_t)width * (uint64_t)height * bpp * (array_size ? array_size : 1u);
+   return mip_levels > 1u ? base + (base >> 1) : base;
+}
+
+void
+npt_staging_pool_init(struct npt_context *ctx)
+{
+   if (mtx_init(&ctx->staging_pool.mutex, mtx_plain) == thrd_success)
+      ctx->staging_pool.inited = true;
+}
+
+void
+npt_staging_pool_fini(struct npt_context *ctx)
+{
+   if (!ctx->staging_pool.inited)
+      return;
+   for (uint32_t i = 0; i < ctx->staging_pool.count; i++) {
+      if (ctx->staging_pool.entries[i].tex)
+         npt_com_release(ctx->staging_pool.entries[i].tex);
+   }
+   ctx->staging_pool.count = 0;
+   ctx->staging_pool.total_bytes = 0;
+   atomic_store_explicit(&ctx->staging_pool.count_atomic, 0u, memory_order_relaxed);
+   mtx_destroy(&ctx->staging_pool.mutex);
+   ctx->staging_pool.inited = false;
+}
+
+static inline void
+npt_staging_pool_remove_at(struct npt_context *ctx, uint32_t idx)
+{
+   ctx->staging_pool.total_bytes -= ctx->staging_pool.entries[idx].est_bytes;
+   const uint32_t tail = --ctx->staging_pool.count;
+   if (idx < tail) {
+      memmove(&ctx->staging_pool.entries[idx],
+              &ctx->staging_pool.entries[idx + 1u],
+              (size_t)(tail - idx) * sizeof(ctx->staging_pool.entries[0]));
+   }
+}
+
+void *
+npt_staging_pool_acquire(struct npt_context *ctx, void *device,
+                         uint32_t width, uint32_t height,
+                         uint32_t mip_levels, uint32_t array_size,
+                         DXGI_FORMAT format, uint32_t cpu_access_flags)
+{
+   if (npt_disable_staging_pool || !ctx || !ctx->staging_pool.inited || !device)
+      return NULL;
+   if (atomic_load_explicit(&ctx->staging_pool.count_atomic, memory_order_relaxed) == 0u)
+      return NULL;
+
+   void *dev_unk = npt_com_canonical_unk(device);
+   const uint32_t mips = mip_levels ? mip_levels : 1u;
+   const uint32_t arr = array_size ? array_size : 1u;
+   void *found = NULL;
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   /* Pop oldest matching entry (FIFO) so in-flight GPU work referencing
+    * recently recycled textures drains before reuse. */
+   for (uint32_t i = 0; i < ctx->staging_pool.count; i++) {
+      if (ctx->staging_pool.entries[i].device_unk == dev_unk &&
+          ctx->staging_pool.entries[i].width == width &&
+          ctx->staging_pool.entries[i].height == height &&
+          ctx->staging_pool.entries[i].mip_levels == mips &&
+          ctx->staging_pool.entries[i].array_size == arr &&
+          ctx->staging_pool.entries[i].format == (uint32_t)format &&
+          ctx->staging_pool.entries[i].cpu_access_flags == cpu_access_flags) {
+         found = ctx->staging_pool.entries[i].tex;
+         npt_staging_pool_remove_at(ctx, i);
+         atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                               ctx->staging_pool.count, memory_order_relaxed);
+         break;
+      }
+   }
+   mtx_unlock(&ctx->staging_pool.mutex);
+   return found;
+}
+
+bool
+npt_staging_pool_try_recycle(struct npt_context *ctx, uint64_t guest_id,
+                             void *tex, npt_object_type actual_type)
+{
+   if (npt_disable_staging_pool || !ctx || !ctx->staging_pool.inited || !tex)
+      return false;
+
+   bool mapped = false;
+   mtx_lock(&ctx->sync_maps.mutex);
+   for (uint32_t i = 0; i < ctx->sync_maps.count; i++) {
+      if (ctx->sync_maps.entries[i].resource_id == guest_id) {
+         mapped = true;
+         break;
+      }
+   }
+   mtx_unlock(&ctx->sync_maps.mutex);
+   if (mapped)
+      return false;
+
+   D3D11_TEXTURE2D_DESC desc;
+   memset(&desc, 0, sizeof(desc));
+   if (actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D) {
+      PFN_ID3D11Texture2D_GetDesc get_desc = NPT_COM_VTBL_FUNC(
+         PFN_ID3D11Texture2D_GetDesc, npt_com_vtable(tex),
+         NPT_VTBL_ID3D11Texture2D_GetDesc);
+      if (!get_desc)
+         return false;
+      get_desc(tex, &desc);
+   } else if (actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1) {
+      D3D11_TEXTURE2D_DESC1 desc1;
+      memset(&desc1, 0, sizeof(desc1));
+      PFN_ID3D11Texture2D1_GetDesc1 get_desc1 = NPT_COM_VTBL_FUNC(
+         PFN_ID3D11Texture2D1_GetDesc1, npt_com_vtable(tex),
+         NPT_VTBL_ID3D11Texture2D1_GetDesc1);
+      if (!get_desc1)
+         return false;
+      get_desc1(tex, &desc1);
+      if (desc1.TextureLayout != 0)
+         return false;
+      desc.Width = desc1.Width;
+      desc.Height = desc1.Height;
+      desc.MipLevels = desc1.MipLevels;
+      desc.ArraySize = desc1.ArraySize;
+      desc.Format = desc1.Format;
+      desc.SampleDesc = desc1.SampleDesc;
+      desc.Usage = desc1.Usage;
+      desc.BindFlags = desc1.BindFlags;
+      desc.CPUAccessFlags = desc1.CPUAccessFlags;
+      desc.MiscFlags = desc1.MiscFlags;
+   } else {
+      return false;
+   }
+
+   /* Pool only CPU_ACCESS_WRITE-only staging textures; CPU_ACCESS_READ
+    * readbacks often stay referenced by in-flight GPU DMA or transient pools. */
+   if (desc.Usage != D3D11_USAGE_STAGING || desc.BindFlags != 0 ||
+       desc.MiscFlags != 0 || desc.SampleDesc.Count > 1u ||
+       desc.SampleDesc.Quality != 0 || !desc.Width || !desc.Height ||
+       !desc.MipLevels || !desc.ArraySize ||
+       (desc.CPUAccessFlags & D3D11_CPU_ACCESS_READ) != 0 ||
+       (desc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) == 0)
+      return false;
+
+   const uint64_t est = npt_staging_est_bytes(
+      desc.Width, desc.Height, desc.MipLevels, desc.ArraySize, desc.Format);
+   if (!est || est > (NPT_STAGING_POOL_MAX_BYTES / 2u))
+      return false;
+
+   /* Only pool when the caller holds the sole host COM reference. */
+   uint32_t refs = npt_com_add_ref(tex);
+   npt_com_release(tex);
+   if (refs != 2u)
+      return false;
+
+   ID3D11Device *dev11 = NULL;
+   PFN_ID3D11DeviceChild_GetDevice get_dev = NPT_COM_VTBL_FUNC(
+      PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(tex),
+      NPT_VTBL_ID3D11DeviceChild_GetDevice);
+   if (!get_dev)
+      return false;
+   get_dev(tex, &dev11);
+   if (!dev11)
+      return false;
+   void *dev_unk = npt_com_canonical_unk(dev11);
+   npt_com_release(dev11);
+
+   void *pool_tex = tex;
+   if (actual_type == NPT_OBJECT_TYPE_ID3D11TEXTURE2D1) {
+      void *tex2d = NULL;
+      if (NPT_FAILED(npt_com_query_interface(tex, &NPT_IID_ID3D11Texture2D, &tex2d)) || !tex2d)
+         return false;
+      npt_com_release(tex);
+      pool_tex = tex2d;
+   }
+
+   void *evict[NPT_STAGING_POOL_MAX_ENTRIES];
+   uint32_t evict_count = 0;
+   const uint64_t now = npt_staging_now_ns();
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   while (ctx->staging_pool.count >= NPT_STAGING_POOL_MAX_ENTRIES ||
+          (ctx->staging_pool.count > 0 &&
+           ctx->staging_pool.total_bytes + est > NPT_STAGING_POOL_MAX_BYTES)) {
+      uint32_t oldest = 0;
+      for (uint32_t i = 1; i < ctx->staging_pool.count; i++) {
+         if (ctx->staging_pool.entries[i].last_used_ns <
+             ctx->staging_pool.entries[oldest].last_used_ns)
+            oldest = i;
+      }
+      evict[evict_count++] = ctx->staging_pool.entries[oldest].tex;
+      npt_staging_pool_remove_at(ctx, oldest);
+   }
+   uint32_t idx = ctx->staging_pool.count++;
+   ctx->staging_pool.entries[idx].device_unk = dev_unk;
+   ctx->staging_pool.entries[idx].tex = pool_tex;
+   ctx->staging_pool.entries[idx].width = desc.Width;
+   ctx->staging_pool.entries[idx].height = desc.Height;
+   ctx->staging_pool.entries[idx].mip_levels = desc.MipLevels;
+   ctx->staging_pool.entries[idx].array_size = desc.ArraySize;
+   ctx->staging_pool.entries[idx].format = (uint32_t)desc.Format;
+   ctx->staging_pool.entries[idx].cpu_access_flags = desc.CPUAccessFlags;
+   ctx->staging_pool.entries[idx].est_bytes = est;
+   ctx->staging_pool.entries[idx].last_used_ns = now;
+   ctx->staging_pool.total_bytes += est;
+   atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                         ctx->staging_pool.count, memory_order_relaxed);
+   mtx_unlock(&ctx->staging_pool.mutex);
+
+   for (uint32_t i = 0; i < evict_count; i++)
+      npt_com_release(evict[i]);
+   return true;
+}
+
+void
+npt_staging_pool_flush_device(struct npt_context *ctx, void *device)
+{
+   if (!ctx || !ctx->staging_pool.inited || !device)
+      return;
+   if (atomic_load_explicit(&ctx->staging_pool.count_atomic, memory_order_relaxed) == 0u)
+      return;
+   void *dev_unk = npt_com_canonical_unk(device);
+   void *evict[NPT_STAGING_POOL_MAX_ENTRIES];
+   uint32_t evict_count = 0;
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   for (uint32_t i = 0; i < ctx->staging_pool.count;) {
+      if (ctx->staging_pool.entries[i].device_unk == dev_unk) {
+         evict[evict_count++] = ctx->staging_pool.entries[i].tex;
+         npt_staging_pool_remove_at(ctx, i);
+      } else {
+         i++;
+      }
+   }
+   atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                         ctx->staging_pool.count, memory_order_relaxed);
+   mtx_unlock(&ctx->staging_pool.mutex);
+
+   for (uint32_t i = 0; i < evict_count; i++)
+      npt_com_release(evict[i]);
+}
+
+void
+npt_staging_pool_gc(struct npt_context *ctx, uint64_t now_ns)
+{
+   if (!ctx || !ctx->staging_pool.inited)
+      return;
+   if (atomic_load_explicit(&ctx->staging_pool.count_atomic, memory_order_relaxed) == 0u)
+      return;
+   void *evict[NPT_STAGING_POOL_MAX_ENTRIES];
+   uint32_t evict_count = 0;
+
+   mtx_lock(&ctx->staging_pool.mutex);
+   for (uint32_t i = 0; i < ctx->staging_pool.count;) {
+      if (now_ns >= ctx->staging_pool.entries[i].last_used_ns &&
+          now_ns - ctx->staging_pool.entries[i].last_used_ns >= NPT_STAGING_POOL_IDLE_NS) {
+         evict[evict_count++] = ctx->staging_pool.entries[i].tex;
+         npt_staging_pool_remove_at(ctx, i);
+      } else {
+         i++;
+      }
+   }
+   atomic_store_explicit(&ctx->staging_pool.count_atomic,
+                         ctx->staging_pool.count, memory_order_relaxed);
+   mtx_unlock(&ctx->staging_pool.mutex);
+
+   for (uint32_t i = 0; i < evict_count; i++)
+      npt_com_release(evict[i]);
 }
