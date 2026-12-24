@@ -4,7 +4,9 @@
  */
 
 #include "npt_com.h"
+#include "npt_defer_sync.h"
 #include "npt_device.h"
+#include "npt_overrides.h"
 #include "npt_renderer.h"
 #include "npt_resource.h"
 #include "npt_ring.h"
@@ -142,6 +144,7 @@ npt_d3d_map_ring_init(struct npt_d3d_map_ring *r, struct npt_com_base *com)
 {
    memset(r, 0, sizeof(*r));
    r->com = com;
+   r->max_slots = NPT_D3D_MAP_SLOT_MAX;
 }
 
 static bool
@@ -173,7 +176,8 @@ alloc_slot_locked(struct npt_d3d_map_ring *r, uint32_t idx)
     * calls, so the first slot of a freshly-grown pool is naturally
     * registered in time.  Pure-async lifecycles would need explicit
     * handling. */
-   (void)fresh;
+   if (fresh && !rndr->shmem_create_host_visible && dev->ring)
+      npt_ring_force_roundtrip(dev->ring);
    r->slots[idx].shmem = s;
    r->slots[idx].shmem_res_id = s->res_id;
    r->slots[idx].offset = (uint32_t)off;
@@ -209,14 +213,28 @@ npt_d3d_map_ring_fini(struct npt_d3d_map_ring *r)
 {
    if (!r->active_count)
       return;
-   struct npt_renderer *rndr = r->com->base.device->renderer;
+   struct npt_device *dev = r->com->base.device;
+   struct npt_renderer *rndr = dev->renderer;
+   const bool shutting_down = npt_device_is_shutting_down(dev);
 
-   /* No pending_seqno wait: rotate_slot is the only consumer and the
-    * ring is going away.  Host-side ordering is covered by COM_RELEASE
-    * (queued in npt_com_destroy before this fini runs). */
    for (uint32_t i = 0; i < r->active_count; i++) {
       if (r->slots[i].shmem) {
-         shmem_reaper_unref(rndr, r->slots[i].shmem);
+         if (shutting_down) {
+            shmem_reaper_unref(rndr, r->slots[i].shmem);
+         } else {
+            /* Ensure any queued UNMAP copy reading this slot has been
+             * consumed by the host ring thread before returning the byte
+             * range to map_pool for reuse. */
+            if (r->slots[i].in_flight) {
+               struct npt_ring *ring = r->slots[i].pending_ring
+                  ? r->slots[i].pending_ring
+                  : dev->ring;
+               if (ring && !npt_ring_seqno_reached(ring, r->slots[i].pending_seqno))
+                  npt_ring_wait_seqno(ring, r->slots[i].pending_seqno);
+            }
+            npt_shmem_pool_free(rndr, &dev->map_pool, r->slots[i].shmem,
+                                r->slots[i].offset, r->aligned_slot_size);
+         }
          r->slots[i].shmem = NULL;
          r->slots[i].shmem_res_id = 0;
       }
@@ -234,29 +252,39 @@ npt_d3d_map_ring_rotate_slot(struct npt_d3d_map_ring *r)
    if (!r->aligned_slot_size)
       return 0;
 
+   const uint32_t cap =
+      (r->max_slots && r->max_slots <= NPT_D3D_MAP_SLOT_MAX)
+         ? r->max_slots : NPT_D3D_MAP_SLOT_MAX;
    const uint32_t cnt = r->active_count;
    const uint32_t next = cnt ? (r->current_slot + 1u) % cnt : 0u;
 
-   /* Fast path: the wrap-around slot is already free. */
-   if (cnt && !r->slots[next].in_flight) {
+   /* in_flight records a submission, not whether the host still needs it.
+    * Check completion before growing the pool, even on a single-slot ring. */
+   struct npt_d3d_map_slot *slot = &r->slots[next];
+   struct npt_ring *ring = NULL;
+   if (cnt && slot->in_flight) {
+      ring = slot->pending_ring ? slot->pending_ring : r->com->base.device->ring;
+      if (cnt < cap && npt_ring_seqno_reached(ring, slot->pending_seqno)) {
+         slot->in_flight = false;
+         slot->pending_ring = NULL;
+      }
+   }
+   if (cnt && !slot->in_flight) {
       r->current_slot = next;
       return next;
    }
 
    /* Grow path: bring up a fresh slot at active_count. */
-   if (cnt < NPT_D3D_MAP_SLOT_MAX && alloc_slot_locked(r, cnt)) {
+   if (cnt < cap && alloc_slot_locked(r, cnt)) {
       r->current_slot = cnt;
       return cnt;
    }
 
    /* At cap (or grow failed): block on the wrap-around slot. */
-   if (r->slots[next].in_flight) {
-      struct npt_ring *ring = r->slots[next].pending_ring
-         ? r->slots[next].pending_ring
-         : r->com->base.device->ring;
-      npt_ring_wait_seqno(ring, r->slots[next].pending_seqno);
-      r->slots[next].in_flight = false;
-      r->slots[next].pending_ring = NULL;
+   if (slot->in_flight) {
+      npt_ring_wait_seqno(ring, slot->pending_seqno);
+      slot->in_flight = false;
+      slot->pending_ring = NULL;
    }
    r->current_slot = next;
    return next;
@@ -293,6 +321,9 @@ npt_d3d11_buffer_aux_destroy(void *aux_raw)
    if (npt_d3d11_buffer_destroy_hook)
       npt_d3d11_buffer_destroy_hook(aux->com);
    npt_d3d_map_ring_fini(&aux->map_ring);
+   free(aux->inline_buf);
+   free(aux->ib_blocks16);
+   free(aux->ib_blocks32);
    free(aux);
 }
 
@@ -305,7 +336,82 @@ npt_d3d11_buffer_aux_init(struct npt_com_base *com,
    npt_d3d_map_ring_init(&aux->map_ring, com);
    com->aux_destroy = npt_d3d11_buffer_aux_destroy;
    aux->defer = -1;
+   aux->d3d11_dev_id = npt_d3d11_device_get_id(com->base.parent);
+   list_inithead(&aux->pend_head);
+   aux->in_pend_list = false;
+   list_inithead(&aux->inline_pend_head);
+   aux->in_inline_pend_list = false;
    (void)dev; (void)host_id;
+}
+
+static struct npt_static_ib_block *
+build_static_ib_blocks(const uint8_t *data, uint32_t byte_width, uint32_t isz,
+                       struct npt_static_ib_block *reuse, uint32_t reuse_cap,
+                       uint32_t *out_count)
+{
+   const uint32_t total_indices = byte_width / isz;
+   if (!total_indices) {
+      free(reuse);
+      *out_count = 0;
+      return NULL;
+   }
+   const uint32_t block_cnt =
+      (total_indices + NPT_STATIC_IB_BLOCK_SIZE - 1u) >> NPT_STATIC_IB_BLOCK_SHIFT;
+   struct npt_static_ib_block *blocks = (block_cnt <= reuse_cap && reuse)
+      ? reuse
+      : realloc(reuse, (size_t)block_cnt * sizeof(*blocks));
+   if (!blocks) {
+      *out_count = 0;
+      return reuse;
+   }
+   for (uint32_t b = 0; b < block_cnt; b++) {
+      const uint32_t first = b << NPT_STATIC_IB_BLOCK_SHIFT;
+      const uint32_t rem = total_indices - first;
+      const uint32_t cnt = rem < NPT_STATIC_IB_BLOCK_SIZE ? rem : NPT_STATIC_IB_BLOCK_SIZE;
+      uint32_t mn = UINT32_MAX, mx = 0;
+      npt_defer_scan_indices(data + (size_t)first * isz, cnt, isz, &mn, &mx);
+      blocks[b].min_idx = mn;
+      blocks[b].max_idx = mx;
+   }
+   *out_count = block_cnt;
+   return blocks;
+}
+
+void
+npt_d3d11_buffer_build_static_ib(struct npt_d3d11_buffer *b,
+                                 const void *data, uint32_t byte_width)
+{
+   struct npt_d3d11_buffer_aux *aux = buf_aux(b);
+   if (!aux || !data || !byte_width || byte_width > (16u * 1024u * 1024u))
+      return;
+   if (!aux->has_desc || !(aux->desc.BindFlags & D3D11_BIND_INDEX_BUFFER))
+      return;
+   if (aux->desc.Usage != D3D11_USAGE_DEFAULT &&
+       aux->desc.Usage != D3D11_USAGE_IMMUTABLE)
+      return;
+   if (aux->desc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT))
+      return;
+   if (aux->desc.MiscFlags & (D3D11_RESOURCE_MISC_SHARED |
+                              D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                              D3D11_RESOURCE_MISC_SHARED_NTHANDLE))
+      return;
+
+   uint32_t c16 = 0, c32 = 0;
+   aux->ib_blocks16 = build_static_ib_blocks(
+      data, byte_width, 2u, aux->ib_blocks16, aux->ib_blocks16_count, &c16);
+   aux->ib_blocks16_count = c16;
+   aux->ib_blocks32 = build_static_ib_blocks(
+      data, byte_width, 4u, aux->ib_blocks32, aux->ib_blocks32_count, &c32);
+   aux->ib_blocks32_count = c32;
+   aux->ib_blocks_valid = (c16 > 0 || c32 > 0);
+}
+
+void
+npt_d3d11_buffer_invalidate_static_ib(struct npt_d3d11_buffer *b)
+{
+   struct npt_d3d11_buffer_aux *aux = buf_aux(b);
+   if (aux)
+      aux->ib_blocks_valid = false;
 }
 
 struct npt_d3d11_buffer_aux *
@@ -695,19 +801,24 @@ npt_d3d11_texture_set_desc(struct npt_d3d11_texture *t,
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux || !d) return;
    aux->width = d->width;
-   aux->height = d->height ? d->height : 1;
-   aux->depth = d->depth ? d->depth : 1;
-   aux->mip_levels = d->mip_levels ? d->mip_levels : 1;
-   aux->array_size = d->array_size ? d->array_size : 1;
+   aux->height = npt_d3d11_texture_effective_height(d->dimension, d->height);
+   aux->depth = npt_d3d11_texture_effective_depth(d->dimension, d->depth);
+   aux->sample_count = d->sample_count ? d->sample_count : 1u;
+   aux->mip_levels = npt_d3d11_texture_calc_mip_levels(
+      d->dimension, aux->width, aux->height, aux->depth,
+      aux->sample_count, d->mip_levels);
+   aux->array_size = d->array_size ? d->array_size : 1u;
    aux->format = d->format;
    aux->bytes_per_pixel = npt_dxgi_format_bytes_per_pixel(d->format);
    aux->usage = d->usage;
    aux->bind_flags = d->bind_flags;
    aux->cpu_access_flags = d->cpu_access_flags;
    aux->misc_flags = d->misc_flags;
-   aux->sample_count = d->sample_count ? d->sample_count : 1;
    aux->sample_quality = d->sample_quality;
    aux->texture_layout = d->texture_layout;
+   aux->dimension = d->dimension;
+   aux->map_ring.max_slots = (d->usage == D3D11_USAGE_STAGING)
+      ? NPT_D3D_MAP_SLOT_MAX_STAGING : NPT_D3D_MAP_SLOT_MAX;
 }
 
 void
@@ -804,7 +915,7 @@ bool
 npt_d3d11_texture_has_desc(const struct npt_d3d11_texture *t)
 {
    const struct npt_d3d11_texture_aux *aux = tex_aux(t);
-   return aux && aux->bytes_per_pixel != 0;
+   return aux && aux->width != 0;
 }
 
 bool
@@ -812,8 +923,9 @@ npt_d3d11_texture_is_mappable(const struct npt_d3d11_texture *t)
 {
    const struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux) return false;
-   if (aux->bytes_per_pixel == 0 ||
-       aux->width == 0 || aux->height == 0 || aux->depth == 0)
+   if (aux->width == 0 || aux->height == 0 || aux->depth == 0)
+      return false;
+   if (npt_dxgi_format_row_bytes(aux->format, aux->width) == 0)
       return false;
    if (aux->usage == D3D11_USAGE_DYNAMIC)
       return (aux->cpu_access_flags & D3D11_CPU_ACCESS_WRITE) != 0;
@@ -826,7 +938,7 @@ npt_d3d11_texture_is_mappable(const struct npt_d3d11_texture *t)
 static inline uint32_t
 mip_dim(uint32_t base, uint32_t mip)
 {
-   return base > (1u << mip) ? (base >> mip) : 1u;
+   return npt_d3d11_texture_mip_dim(base, mip);
 }
 
 static uint32_t
@@ -915,6 +1027,26 @@ npt_d3d11_texture_get_mip_dimensions(const struct npt_d3d11_texture *t,
    if (out_depth)  *out_depth  = mip_dim(aux->depth,  mip);
 }
 
+void
+npt_d3d11_texture_get_mip_dimensions_full(const struct npt_d3d11_texture *t,
+                                          uint32_t subresource,
+                                          uint32_t *out_width,
+                                          uint32_t *out_height,
+                                          uint32_t *out_depth)
+{
+   const struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (!aux) {
+      if (out_width)  *out_width  = 0;
+      if (out_height) *out_height = 0;
+      if (out_depth)  *out_depth  = 0;
+      return;
+   }
+   const uint32_t mip = texture_subresource_mip(aux, subresource);
+   if (out_width)  *out_width  = mip_dim(aux->width,  mip);
+   if (out_height) *out_height = mip_dim(aux->height, mip);
+   if (out_depth)  *out_depth  = mip_dim(aux->depth,  mip);
+}
+
 uint32_t
 npt_d3d11_texture_get_bytes_per_pixel(const struct npt_d3d11_texture *t)
 {
@@ -935,10 +1067,11 @@ npt_d3d11_texture_ensure_map_shmem(struct npt_d3d11_texture *t)
    if (!npt_d3d11_texture_is_mappable(t)) return false;
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux) return false;
-   const uint32_t row_bytes = aux->width * aux->bytes_per_pixel;
+   const uint32_t row_bytes = npt_dxgi_format_row_bytes(aux->format, aux->width);
    const uint32_t aligned_row_pitch = (row_bytes + 255u) & ~255u;
+   const uint32_t rows = npt_dxgi_format_subresource_rows(aux->format, aux->height);
    const uint64_t per_slot = (uint64_t)aligned_row_pitch *
-                             (uint64_t)aux->height *
+                             (uint64_t)rows *
                              (uint64_t)aux->depth;
    const uint64_t aligned_slot = (per_slot + 63u) & ~(uint64_t)63u;
    /* Per-slot cap: the same per-transfer bound as one RESOURCE_UPDATE.
@@ -954,6 +1087,9 @@ npt_d3d11_texture_ensure_map_shmem(struct npt_d3d11_texture *t)
 }
 
 const struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux_const(const struct npt_d3d11_texture *t)
+{ return tex_aux(t); }
+
+struct npt_d3d11_texture_aux *npt_d3d11_texture_get_aux(struct npt_d3d11_texture *t)
 { return tex_aux(t); }
 
 uint32_t npt_d3d11_texture_get_usage(const struct npt_d3d11_texture *t)
@@ -1015,6 +1151,7 @@ bool npt_d3d11_texture_get_is_mapped(const struct npt_d3d11_texture *t)
 
 void npt_d3d11_texture_set_mapped_state(struct npt_d3d11_texture *t,
                                         uint32_t subresource, uint32_t row_pitch,
+                                        uint32_t depth_pitch,
                                         uint32_t byte_size, uint32_t access_flags)
 {
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
@@ -1023,6 +1160,7 @@ void npt_d3d11_texture_set_mapped_state(struct npt_d3d11_texture *t,
    aux->map_ring.last_map_access_flags = access_flags;
    aux->last_map_subresource = subresource;
    aux->last_map_row_pitch = row_pitch;
+   aux->last_map_depth_pitch = depth_pitch;
    aux->last_map_byte_size = byte_size;
 }
 
@@ -1032,11 +1170,17 @@ void npt_d3d11_texture_clear_mapped_state(struct npt_d3d11_texture *t)
    if (!aux) return;
    aux->map_ring.is_mapped = false;
    aux->map_ring.last_map_access_flags = 0;
+   aux->last_map_row_pitch = 0;
+   aux->last_map_depth_pitch = 0;
    aux->last_map_byte_size = 0;
 }
 
 uint32_t npt_d3d11_texture_get_last_map_subresource(const struct npt_d3d11_texture *t)
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_subresource : 0; }
+uint32_t npt_d3d11_texture_get_last_map_row_pitch(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_row_pitch : 0; }
+uint32_t npt_d3d11_texture_get_last_map_depth_pitch(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_depth_pitch : 0; }
 uint32_t npt_d3d11_texture_get_last_map_byte_size(const struct npt_d3d11_texture *t)
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->last_map_byte_size : 0; }
 uint32_t npt_d3d11_texture_get_last_map_access_flags(const struct npt_d3d11_texture *t)
@@ -1046,12 +1190,44 @@ uint32_t npt_d3d11_texture_get_cached_row_pitch(const struct npt_d3d11_texture *
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->cached_row_pitch : 0; }
 uint32_t npt_d3d11_texture_get_cached_depth_pitch(const struct npt_d3d11_texture *t)
 { const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->cached_depth_pitch : 0; }
+uint32_t npt_d3d11_texture_get_cached_pitch_subresource(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->cached_pitch_subresource : 0; }
 
 void npt_d3d11_texture_set_cached_pitches(struct npt_d3d11_texture *t,
+                                          uint32_t subresource,
                                           uint32_t row_pitch, uint32_t depth_pitch)
 {
    struct npt_d3d11_texture_aux *aux = tex_aux(t);
    if (!aux) return;
+   aux->cached_pitch_subresource = subresource;
    aux->cached_row_pitch = row_pitch;
    aux->cached_depth_pitch = depth_pitch;
+}
+
+bool npt_d3d11_texture_is_host_dirty(const struct npt_d3d11_texture *t)
+{ const struct npt_d3d11_texture_aux *aux = tex_aux(t); return aux ? aux->host_dirty_from_gpu : true; }
+
+void npt_d3d11_texture_mark_host_dirty(struct npt_d3d11_texture *t)
+{
+   struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (aux) aux->host_dirty_from_gpu = true;
+}
+
+bool npt_d3d11_texture_sub_is_fresh(const struct npt_d3d11_texture *t, uint32_t subresource)
+{
+   const struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (!aux || aux->host_dirty_from_gpu || subresource >= 64u)
+      return false;
+   return (aux->cpu_written_sub_mask & (1ull << subresource)) == 0ull;
+}
+
+void npt_d3d11_texture_mark_sub_written(struct npt_d3d11_texture *t, uint32_t subresource)
+{
+   struct npt_d3d11_texture_aux *aux = tex_aux(t);
+   if (!aux) return;
+   aux->last_written_sub = subresource;
+   if (subresource < 64u)
+      aux->cpu_written_sub_mask |= (1ull << subresource);
+   else
+      aux->host_dirty_from_gpu = true;
 }

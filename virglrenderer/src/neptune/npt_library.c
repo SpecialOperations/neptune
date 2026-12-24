@@ -54,6 +54,17 @@ npt_library_sym(void *handle, const char *name)
 }
 
 #ifdef __APPLE__
+static void *
+npt_library_opt_sym(void *handle, const char *name)
+{
+   dlerror();
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+   void *sym = dlsym(handle, name);
+#pragma GCC diagnostic pop
+   return dlerror() ? NULL : sym;
+}
+
 /* Bind the backend's embedder API from the loaded umbrella.  d3dmetal
  * prefixes its exports dmn_, dxmt prefixes them dxmt_; probing
  * event_create() for each identifies the backend, which the
@@ -100,6 +111,11 @@ npt_library_load_embedder_api(struct npt_d3d_library *lib)
          ((union { void *p; int (*f)(void *); }){
             .p = npt_library_sym(mod, name) }).f;
 
+      snprintf(name, sizeof(name), "%sevent_signal", candidates[i].prefix);
+      lib->pfn_event_signal =
+         ((union { void *p; void (*f)(void *); }){
+            .p = npt_library_sym(mod, name) }).f;
+
       /* Optional, as on the Linux side.  DXMT has no D3D12 at all, so
        * it exports nothing here. */
       snprintf(name, sizeof(name), "%sopen_existing_heap_from_fd",
@@ -108,6 +124,30 @@ npt_library_load_embedder_api(struct npt_d3d_library *lib)
          ((union { void *p;
                    PFN_npt_lib_darwin_open_existing_heap_from_fd f; }){
             .p = npt_library_sym(mod, name) }).f;
+
+      snprintf(name, sizeof(name), "%stexture_iosurface_id",
+               candidates[i].prefix);
+      lib->pfn_texture_iosurface_id =
+         ((union { void *p; uint32_t (*f)(void *); }){
+            .p = npt_library_opt_sym(mod, name) }).f;
+
+      snprintf(name, sizeof(name), "%stexture_create_iosurface_mach_port",
+               candidates[i].prefix);
+      lib->pfn_texture_create_iosurface_mach_port =
+         ((union { void *p; uint32_t (*f)(void *); }){
+            .p = npt_library_opt_sym(mod, name) }).f;
+
+      snprintf(name, sizeof(name), "%sfence_create_shared_event_mach_port",
+               candidates[i].prefix);
+      lib->pfn_fence_create_shared_event_mach_port =
+         ((union { void *p; uint32_t (*f)(void *); }){
+            .p = npt_library_opt_sym(mod, name) }).f;
+
+      snprintf(name, sizeof(name), "%sbuffer_import_shm",
+               candidates[i].prefix);
+      lib->pfn_buffer_import_shm =
+         ((union { void *p; HRESULT (*f)(void *, void *, int, uint64_t, uint64_t); }){
+            .p = npt_library_opt_sym(mod, name) }).f;
       return;
    }
    npt_log("backend embedder API (dmn_/dxmt_event_*) not found");

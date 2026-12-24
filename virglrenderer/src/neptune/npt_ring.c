@@ -15,16 +15,87 @@
 #include <sys/resource.h>
 
 #if defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <sys/qos.h>
+
+#define NPT_OS_SYNC_NONE 0x00000000u
+#define NPT_OS_CLOCK_MACH_ABSOLUTE_TIME 32u
+#define NPT_RING_WAKE_SLEEPING (1u << 0)
+#define NPT_RING_WAKE_NOTIFY   (1u << 1)
+#define NPT_RING_WAKE_FEEDBACK (1u << 2)
+#define NPT_RING_WAKE_SEQ_STEP (1u << 3)
+typedef int (*PFN_os_sync_wait_on_address_with_timeout)(
+   void *addr, uint64_t value, size_t size, uint32_t flags,
+   uint32_t clockid, uint64_t timeout_ns);
+typedef int (*PFN_os_sync_wake_by_address_any)(
+   void *addr, size_t size, uint32_t flags);
+
+static PFN_os_sync_wait_on_address_with_timeout pfn_os_sync_wait;
+static PFN_os_sync_wake_by_address_any pfn_os_sync_wake;
+static once_flag npt_os_sync_once = ONCE_FLAG_INIT;
+static once_flag npt_ring_timebase_once = ONCE_FLAG_INIT;
+static mach_timebase_info_data_t npt_ring_timebase;
+
+static void
+npt_os_sync_resolve(void)
+{
+   pfn_os_sync_wait =
+      (PFN_os_sync_wait_on_address_with_timeout)(uintptr_t)
+         dlsym(RTLD_DEFAULT, "os_sync_wait_on_address_with_timeout");
+   pfn_os_sync_wake =
+      (PFN_os_sync_wake_by_address_any)(uintptr_t)
+         dlsym(RTLD_DEFAULT, "os_sync_wake_by_address_any");
+}
+
+static void
+npt_ring_timebase_init(void)
+{
+   mach_timebase_info(&npt_ring_timebase);
+   if (!npt_ring_timebase.numer || !npt_ring_timebase.denom) {
+      npt_ring_timebase.numer = 1;
+      npt_ring_timebase.denom = 1;
+   }
+}
 #endif
 #endif
+
+static once_flag npt_zerocopy_once = ONCE_FLAG_INIT;
+static bool npt_ring_trusted_zerocopy;
+static once_flag npt_spin_budget_once = ONCE_FLAG_INIT;
+static uint64_t npt_ring_max_spin_ns = 72000ull;
+
+static void
+npt_zerocopy_init(void)
+{
+   const char *e = getenv("NPT_TRUSTED_GUEST_ZEROCOPY");
+   npt_ring_trusted_zerocopy = (e && e[0] == '1');
+}
+
+static void
+npt_spin_budget_init(void)
+{
+   const char *e = getenv("NPT_RING_MAX_SPIN_NS");
+   if (e && e[0] >= '0' && e[0] <= '9') {
+      char *end = NULL;
+      errno = 0;
+      unsigned long long v = strtoull(e, &end, 10);
+      if (errno == 0 && end != e && *end == '\0') {
+         if (v > 1000000ull)
+            v = 1000000ull;
+         npt_ring_max_spin_ns = (uint64_t)v;
+      }
+   }
+}
 
 #include "npt_context.h"
 #include "npt_cs.h"
 #include "npt_feedback.h"  /* NPT_FEEDBACK_POLL_INTERVAL_NS */
 #include "npt_library.h"   /* struct npt_d3d_library (workaround_flags) */
+#include "npt_overrides.h"
 #include "npt_profile.h"
+#include "npt_resource.h"
 #include "npt_dispatch.h"
 #include "neptune-protocol/npt_protocol_host_dispatch.h"
 
@@ -64,9 +135,16 @@ npt_ring_init_control(struct npt_ring *ring, const struct npt_ring_layout *layou
    ctrl->head = get_resource_pointer(layout->resource, layout->head.begin);
    ctrl->tail = get_resource_pointer(layout->resource, layout->tail.begin);
    ctrl->status = get_resource_pointer(layout->resource, layout->status.begin);
+   ctrl->heartbeat = NULL;
+   if (layout->buffer.begin >= NPT_RING_HEARTBEAT_OFFSET + sizeof(uint64_t) &&
+       layout->status.end <= NPT_RING_HEARTBEAT_OFFSET &&
+       NPT_RING_HEARTBEAT_OFFSET + sizeof(uint64_t) <= layout->resource->size) {
+      ctrl->heartbeat = (volatile _Atomic uint64_t *)get_resource_pointer(
+         layout->resource, NPT_RING_HEARTBEAT_OFFSET);
+   }
 
-   /* head and status are host-owned: reject pre-populated values. */
-   if (*ctrl->head || *ctrl->status) {
+   /* head, status, and heartbeat are host-owned: reject pre-populated values. */
+   if (*ctrl->head || *ctrl->status || (ctrl->heartbeat && *ctrl->heartbeat)) {
       npt_log("ring: res %u head@%u=0x%08x status@%u=0x%08x tail@%u=0x%08x "
               "not zero at create (stale ring memory or aliased blob)",
               layout->resource->res_id, (unsigned)layout->head.begin,
@@ -82,6 +160,16 @@ static void
 npt_ring_store_head(struct npt_ring *ring, uint32_t ring_head)
 {
    atomic_store_explicit(ring->control.head, ring_head, memory_order_release);
+}
+
+static inline void
+npt_ring_flush_head(struct npt_ring *ring, uint32_t cur_ring_head)
+{
+   if (cur_ring_head == ring->published_head)
+      return;
+   npt_ring_store_head(ring, cur_ring_head);
+   npt_context_on_ring_seqno_update(ring->context, ring->id, cur_ring_head);
+   ring->published_head = cur_ring_head;
 }
 
 static uint32_t
@@ -226,14 +314,42 @@ npt_ring_wait_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
    return ok && !stopped;
 }
 
-static uint64_t
+static inline uint64_t
+npt_ring_spin_clock_now(void)
+{
+#if defined(__APPLE__)
+   return mach_absolute_time();
+#else
+   return npt_ring_now();
+#endif
+}
+
+static inline uint64_t
+npt_ring_spin_ns_to_ticks(uint64_t ns)
+{
+#if defined(__APPLE__)
+   call_once(&npt_ring_timebase_once, npt_ring_timebase_init);
+   if (npt_ring_timebase.numer == npt_ring_timebase.denom)
+      return ns;
+   return (uint64_t)(((__uint128_t)ns * npt_ring_timebase.denom) /
+                     npt_ring_timebase.numer);
+#else
+   return ns;
+#endif
+}
+
+static inline uint64_t
 npt_ring_now(void)
 {
+#if defined(__APPLE__)
+   return npt_profile_now_ns();
+#else
    const uint64_t ns_per_sec = 1000000000llu;
    struct timespec now;
    if (clock_gettime(CLOCK_MONOTONIC, &now))
       return 0;
    return ns_per_sec * now.tv_sec + now.tv_nsec;
+#endif
 }
 
 /* Feedback entries owe the idle-gap poll an advance.  A fence entry
@@ -284,28 +400,13 @@ npt_ring_cond_wait_ns(struct npt_ring *ring, uint64_t ns)
 #endif
 }
 
-static void
-npt_ring_relax(uint32_t *iter)
+static inline void
+npt_ring_pause_cpu(void)
 {
-   const uint32_t busy_wait_order = 4;
-   const uint32_t base_sleep_us = 10;
-
-   (*iter)++;
-   if (*iter < (1u << busy_wait_order)) {
-      thrd_yield();
-      return;
-   }
-
-   const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
-   const uint32_t us = base_sleep_us << shift;
-   const struct timespec ts = {
-      .tv_sec = us / 1000000,
-      .tv_nsec = (us % 1000000) * 1000,
-   };
-#ifdef __APPLE__
-   nanosleep(&ts, NULL);
-#else
-   clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+#if defined(__aarch64__) || defined(_M_ARM64)
+   __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+   __builtin_ia32_pause();
 #endif
 }
 
@@ -324,18 +425,43 @@ npt_ring_submit_cmd(struct npt_ring *ring,
    npt_cs_decoder_set_buffer_stream(dec, buffer, size);
    const bool prof_enabled = npt_profile_enabled();
    npt_profile_record_read(&ring->profile, (uint32_t)size);
+   const uint32_t batch_tail = npt_ring_load_tail(ring);
+   const bool wait_ring_active =
+      atomic_load_explicit(&ring->context->wait_ring.id,
+                           memory_order_acquire) == ring->id;
 
    while (npt_cs_decoder_has_command(dec)) {
-      /* Peek for per-method attribution; the dispatcher peeks again. */
-      uint32_t cmd_type = 0;
-      uint64_t t0 = 0;
-      if (prof_enabled) {
-         struct npt_command_header peek;
-         npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
-         cmd_type = peek.cmd_type;
-         t0 = npt_profile_now_ns();
+      struct npt_command_header peek;
+      npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
+      if (npt_cs_decoder_get_fatal(dec)) {
+         npt_cs_decoder_reset(dec);
+         return false;
       }
+      const uint32_t cmd_type = peek.cmd_type;
+      const bool is_reply_cmd = (peek.cmd_flags & NPT_CMD_FLAG_REPLY) != 0;
+      const bool is_wait_cmd =
+         cmd_type == NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RING,
+                                             NPT_TRANSPORT_RING_WAIT_VQ_SEQNO) ||
+         cmd_type == NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RING,
+                                             NPT_TRANSPORT_RING_WAIT_SEQNO) ||
+         cmd_type == NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RESOURCE,
+                                             NPT_TRANSPORT_RESOURCE_MAP) ||
+         cmd_type == NPT_CMD_TYPE(255u, NPT_IFACE_ID_IDXGIKeyedMutex,
+                                  NPT_METHOD_IDXGIKeyedMutex_AcquireSync);
+      const bool is_flush_cmd =
+         cmd_type == NPT_CMD_TYPE(255u, NPT_IFACE_ID_ID3D11DeviceContext,
+                                  NPT_METHOD_ID3D11DeviceContext_Flush) ||
+         cmd_type == NPT_CMD_TYPE(255u, NPT_IFACE_ID_ID3D11DeviceContext,
+                                  NPT_METHOD_ID3D11DeviceContext_FinishCommandList) ||
+         cmd_type == NPT_CMD_TYPE(255u, NPT_IFACE_ID_ID3D11DeviceContext3,
+                                  NPT_METHOD_ID3D11DeviceContext3_Flush1);
 
+      if (is_reply_cmd || is_wait_cmd || is_flush_cmd)
+         npt_ring_flush_head(ring, ring_head + (uint32_t)(dec->cur - buffer));
+
+      const uint64_t t0 = prof_enabled ? npt_profile_now_ns() : 0;
+
+      ring->encoder.wrote_reply = false;
       if (!npt_context_dispatch_one_command(ring->context, &ring->dispatch,
                                             dec, &ring->encoder)) {
          npt_log("ring_submit_cmd: dispatch failed");
@@ -349,11 +475,17 @@ npt_ring_submit_cmd(struct npt_ring *ring,
          npt_profile_maybe_dump(&ring->profile);
       }
 
-      /* Publish head mid-stream so the producer can refill space. */
-      const uint32_t cur_ring_head = ring_head + (dec->cur - buffer);
-      npt_ring_store_head(ring, cur_ring_head);
-
-      npt_context_on_ring_seqno_update(ring->context, ring->id, cur_ring_head);
+      /* Batch head stores to avoid per-command release+seqno traffic unless
+       * a reply was written, a sync/flush barrier crossed, >= 8 KiB progressed,
+       * free ring space drops below 25%, or another ring waits on our seqno. */
+      const uint32_t cur_ring_head = ring_head + (uint32_t)(dec->cur - buffer);
+      const uint32_t pending_bytes = batch_tail - ring->published_head;
+      if (ring->encoder.wrote_reply || is_reply_cmd || is_flush_cmd ||
+          (uint32_t)(cur_ring_head - ring->published_head) >= 8192u ||
+          pending_bytes >= (ring->buffer.size * 3u) / 4u ||
+          wait_ring_active) {
+         npt_ring_flush_head(ring, cur_ring_head);
+      }
 
       /* A sustained batch keeps the ring busy for seconds at a time, so
        * publishing feedback only once the ring drains would freeze the
@@ -364,6 +496,7 @@ npt_ring_submit_cmd(struct npt_ring *ring,
       npt_feedback_poll(ring->context, &ring->feedback_poll_skip);
    }
 
+   npt_ring_flush_head(ring, ring_head + (uint32_t)size);
    npt_cs_decoder_reset(dec);
    return true;
 }
@@ -417,85 +550,25 @@ npt_ring_thread(void *arg)
    }
 #endif
 
-   uint64_t last_submit = npt_ring_now();
-   uint32_t relax_iter = 0;
+   call_once(&npt_zerocopy_once, npt_zerocopy_init);
+   call_once(&npt_spin_budget_once, npt_spin_budget_init);
+
+   /* Cap adaptive empty-ring spin to <= 72 us (overridable via NPT_RING_MAX_SPIN_NS). */
+   const uint64_t max_spin_ns =
+      ring->idle_timeout < npt_ring_max_spin_ns ? ring->idle_timeout : npt_ring_max_spin_ns;
+   const uint64_t spin_budget_ticks = npt_ring_spin_ns_to_ticks(max_spin_ns);
+   const uint64_t safety_sleep_ns = 10ull * 1000ull * 1000ull;
+   uint64_t spin_start_ticks = 0;
+   uint64_t last_gc_ns = 0;
+   uint32_t spin_iter = 0;
+   bool spin_armed = false;
+   bool in_idle = false;
    int ret = 0;
-   while (ring->started) {
-      /* An empty ring past the idle timeout waits; feedback decides only
-       * whether the wait is bounded by the poll cadence. */
-      bool notified = false;
-      if (npt_ring_now() >= last_submit + ring->idle_timeout) {
-         const uint64_t idle_t0 =
-            npt_profile_enabled() ? npt_profile_now_ns() : 0;
 
-         /* Clearing the flags, reading the tail and entering the wait
-          * all happen under ring->mutex -- the lock the notify helpers
-          * set those flags under.  That is what makes a notify arriving
-          * mid-decision unmissable: it either lands before the clear and
-          * is seen here, or it blocks on the mutex until this thread is
-          * inside the wait, where the broadcast reaches it. */
-         mtx_lock(&ring->mutex);
-         ring->pending_notify = false;
-         /* A poll is owed if an entry is on the pending list or one was
-          * armed off this thread since the last look. */
-         const bool poll_owed =
-            ring->feedback_notify || npt_ring_feedback_pending(ctx);
-         ring->feedback_notify = false;
-
-         /* Dekker pairing with the guest submit path (store tail, then
-          * load status): set IDLE with a seq_cst RMW BEFORE deciding
-          * from the tail whether to sleep.  The guest orders its tail
-          * store before its status load with a full fence, so at least
-          * one side always sees the other: either the tail read below
-          * sees the new tail and the wait is skipped, or the guest sees
-          * IDLE and rings the doorbell, which takes ring->mutex and so
-          * cannot land between this decision and the wait.  Deciding
-          * from a tail read taken before the IDLE transition lets a
-          * submit slip through the gap -- guest misses IDLE (no
-          * doorbell), host misses the tail -> the ring parks with work
-          * already published. */
-         npt_ring_set_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
-         const bool wait = ring->buffer.cur == npt_ring_load_tail(ring);
-         if (wait && ring->started) {
-            if (poll_owed) {
-               /* Sleep straight to the next poll deadline instead of
-                * spending the yield/10us relax ramp to get there. */
-               npt_ring_cond_wait_ns(ring, NPT_FEEDBACK_POLL_INTERVAL_NS);
-            } else {
-               /* Bounded backstop rather than an unbounded park: the
-                * blob pages the tail lives in can lag reconciliation
-                * (the page-staleness race the guest-side relax works
-                * around), so a stale tail read despite the ordering
-                * above has to recover by timeout instead of wedging the
-                * ring.  100 ms keeps an idle ring near ~10 wakeups/s,
-                * preserving the point of parking. */
-               npt_ring_cond_wait_ns(ring, 100ull * 1000 * 1000);
-            }
-         }
-         npt_ring_unset_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
-         /* Only a guest doorbell puts the thread back on the hot path.
-          * A poll-cadence timeout or a feedback wake must not, or the
-          * thread drops out of the idle regime into the relax spin the
-          * wait exists to avoid -- so read the doorbell flag rather than
-          * the wait's return code, which cannot tell them apart. */
-         notified = ring->pending_notify;
-         mtx_unlock(&ring->mutex);
-
-         if (wait && npt_profile_enabled())
-            npt_profile_record_idle_wait(&ring->profile,
-                                         npt_profile_now_ns() - idle_t0);
-
-         if (!ring->started)
-            break;
-      }
-
-      if (notified) {
-         last_submit = npt_ring_now();
-         relax_iter = 0;
-      }
-
+   while (atomic_load_explicit(&ring->started, memory_order_acquire)) {
+      /* Check cmd_size BEFORE any clock call or idle transition. */
       const uint32_t cmd_size = npt_ring_load_tail(ring) - ring->buffer.cur;
-      if (cmd_size) {
+      if (likely(cmd_size != 0)) {
          if (cmd_size > ring->buffer.size) {
             npt_log("%s: cmd_size(%u) > ring->buffer.size(%u)", __func__, cmd_size,
                     ring->buffer.size);
@@ -504,18 +577,30 @@ npt_ring_thread(void *arg)
          }
 
          const uint32_t ring_head = ring->buffer.cur;
-         npt_ring_read_buffer(ring, ring->cmd, cmd_size);
+         const uint32_t offset = ring_head & ring->buffer.mask;
+         const uint8_t *cmd_buf;
+         if (npt_ring_trusted_zerocopy && offset + cmd_size <= ring->buffer.size) {
+            cmd_buf = ring->buffer.data + offset;
+            ring->buffer.cur += cmd_size;
+         } else {
+            npt_ring_read_buffer(ring, ring->cmd, cmd_size);
+            cmd_buf = ring->cmd;
+         }
 
-         if (!npt_ring_submit_cmd(ring, ring->cmd, cmd_size, ring_head)) {
+         if (!npt_ring_submit_cmd(ring, cmd_buf, cmd_size, ring_head)) {
             ret = -EINVAL;
             break;
          }
 
-         last_submit = npt_ring_now();
-         relax_iter = 0;
-      } else {
-         /* Buffer empty.  Catch a driver bug where the guest waits
-          * on a seqno this ring can't reach. */
+         spin_iter = 0;
+         spin_armed = false;
+         in_idle = false;
+         continue;
+      }
+
+      if (in_idle || (spin_iter & 31u) == 0u) {
+         /* Buffer empty.  Catch a driver bug where the guest waits on a
+          * seqno this ring can't reach (lockless fast guard on ctx). */
          uint32_t wait_ring_seqno = 0;
          if (npt_context_get_wait_ring_seqno(ctx, ring->id,
                                              &wait_ring_seqno)) {
@@ -528,27 +613,127 @@ npt_ring_thread(void *arg)
             }
          }
 
-         /* Drain pending feedback while idle.  The host D3D11
-          * context is single-threaded — interleaving feedback polls
-          * with batched draws would break the host driver, so the
-          * poll has to land in the idle gap.  Idle polls use the
-          * short interval: nothing is being decoded, so the only
-          * cost is the poll itself, and this is what bounds guest
-          * GetCompletedValue latency on a quiet ring. */
+         /* Drain pending feedback while idle (no-op unless pending_count > 0). */
          npt_feedback_poll_interval(ctx, NPT_FEEDBACK_POLL_IDLE_INTERVAL_NS);
+      }
 
-         /* Cap relax_iter while feedback is pending: GPU execution
-          * of a queued Signal lags by ms, so longer sleeps would
-          * miss the value advancing.  16 keeps the next sleep ~10 us. */
-         if (npt_ring_feedback_pending(ctx) && relax_iter > 16)
-            relax_iter = 16;
+      if (!in_idle && spin_budget_ticks > 0) {
+         if ((spin_iter & 31u) == 0u) {
+            const uint64_t now_ticks = npt_ring_spin_clock_now();
+            if (!spin_armed) {
+               spin_start_ticks = now_ticks;
+               spin_armed = true;
+            } else if (now_ticks - spin_start_ticks >= spin_budget_ticks) {
+               in_idle = true;
+            }
+         }
+         if (!in_idle) {
+            const uint64_t relax_t0 =
+               npt_profile_enabled() ? npt_profile_now_ns() : 0;
+            npt_ring_pause_cpu();
+            spin_iter++;
+            if (npt_profile_enabled())
+               npt_profile_record_relax(&ring->profile,
+                                        npt_profile_now_ns() - relax_t0);
+            continue;
+         }
+      }
 
-         const uint64_t relax_t0 =
-            npt_profile_enabled() ? npt_profile_now_ns() : 0;
-         npt_ring_relax(&relax_iter);
-         if (npt_profile_enabled())
-            npt_profile_record_relax(&ring->profile,
-                                     npt_profile_now_ns() - relax_t0);
+      /* Idle wait regime.  Rate-limit pool GC to every >= 100 ms. */
+      const uint64_t gc_now = npt_ring_now();
+      if (gc_now - last_gc_ns >= 100000000ull) {
+         last_gc_ns = gc_now;
+         npt_staging_pool_gc(ctx, gc_now);
+      }
+
+      const uint64_t idle_t0 =
+         npt_profile_enabled() ? npt_profile_now_ns() : 0;
+      bool notified = false;
+      bool waited = false;
+      bool slept_private = false;
+
+#if defined(__APPLE__)
+      if (atomic_load_explicit(&ring->private_wake, memory_order_acquire) &&
+          pfn_os_sync_wait) {
+         slept_private = true;
+         const bool poll_owed = npt_ring_feedback_pending(ctx);
+
+         uint32_t cur_state =
+            atomic_load_explicit(&ring->wake_state, memory_order_relaxed);
+         uint32_t expected_state;
+         do {
+            expected_state =
+               (cur_state & ~(NPT_RING_WAKE_NOTIFY | NPT_RING_WAKE_FEEDBACK)) |
+               NPT_RING_WAKE_SLEEPING;
+         } while (!atomic_compare_exchange_weak_explicit(
+            &ring->wake_state, &cur_state, expected_state,
+            memory_order_seq_cst, memory_order_relaxed));
+
+         npt_ring_set_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
+
+         const bool has_cmd = npt_ring_load_tail(ring) != ring->buffer.cur;
+         const bool stopped =
+            !atomic_load_explicit(&ring->started, memory_order_acquire);
+         notified = (cur_state & NPT_RING_WAKE_NOTIFY) != 0u;
+
+         if (!has_cmd && !stopped && !notified &&
+             !(cur_state & NPT_RING_WAKE_FEEDBACK)) {
+            waited = true;
+            const uint64_t timeout_ns =
+               poll_owed ? NPT_FEEDBACK_IDLE_WAIT_NS : safety_sleep_ns;
+            int wrc = pfn_os_sync_wait(&ring->wake_state, expected_state,
+                                       sizeof(uint32_t), NPT_OS_SYNC_NONE,
+                                       NPT_OS_CLOCK_MACH_ABSOLUTE_TIME,
+                                       timeout_ns);
+            if (wrc < 0 && errno != ETIMEDOUT && errno != EINTR && errno != EFAULT) {
+               atomic_store_explicit(&ring->private_wake, false,
+                                     memory_order_release);
+               slept_private = false;
+            }
+         }
+
+         const uint32_t wake_after = atomic_fetch_and_explicit(
+            &ring->wake_state, ~NPT_RING_WAKE_SLEEPING, memory_order_acq_rel);
+         npt_ring_unset_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
+         if ((wake_after & NPT_RING_WAKE_NOTIFY) ||
+             npt_ring_load_tail(ring) != ring->buffer.cur)
+            notified = true;
+         if (waited && npt_profile_enabled())
+            npt_profile_record_idle_wait(&ring->profile,
+                                         npt_profile_now_ns() - idle_t0);
+         if (!atomic_load_explicit(&ring->started, memory_order_acquire))
+            break;
+      }
+#endif
+      if (!slept_private) {
+         mtx_lock(&ring->mutex);
+         ring->pending_notify = false;
+         const bool poll_owed =
+            ring->feedback_notify || npt_ring_feedback_pending(ctx);
+         ring->feedback_notify = false;
+
+         npt_ring_set_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
+         const bool wait = ring->buffer.cur == npt_ring_load_tail(ring);
+         if (wait && ring->started) {
+            waited = true;
+            npt_ring_cond_wait_ns(
+               ring, poll_owed ? NPT_FEEDBACK_IDLE_WAIT_NS : safety_sleep_ns);
+         }
+         npt_ring_unset_status_bits(ring, NPT_RING_STATUS_IDLE_BIT);
+         notified = ring->pending_notify;
+         mtx_unlock(&ring->mutex);
+
+         if (waited && npt_profile_enabled())
+            npt_profile_record_idle_wait(&ring->profile,
+                                         npt_profile_now_ns() - idle_t0);
+         if (!ring->started)
+            break;
+      }
+
+      if (notified) {
+         spin_iter = 0;
+         spin_armed = false;
+         in_idle = false;
       }
    }
 
@@ -560,16 +745,39 @@ npt_ring_thread(void *arg)
    return ret;
 }
 
+#if defined(__APPLE__)
+static void
+npt_ring_private_wake_host(struct npt_ring *ring, uint32_t wake_bits)
+{
+   uint32_t cur = atomic_load_explicit(&ring->wake_state, memory_order_relaxed);
+   uint32_t next;
+   do {
+      next = (cur | wake_bits) + NPT_RING_WAKE_SEQ_STEP;
+   } while (!atomic_compare_exchange_weak_explicit(
+      &ring->wake_state, &cur, next,
+      memory_order_seq_cst, memory_order_relaxed));
+
+   if ((cur & NPT_RING_WAKE_SLEEPING) && pfn_os_sync_wake)
+      pfn_os_sync_wake(&ring->wake_state, sizeof(uint32_t), NPT_OS_SYNC_NONE);
+}
+#endif
+
 void
 npt_ring_start(struct npt_ring *ring)
 {
    int ret;
 
    assert(!ring->started);
-   ring->started = true;
+#if defined(__APPLE__)
+   call_once(&npt_os_sync_once, npt_os_sync_resolve);
+   call_once(&npt_ring_timebase_once, npt_ring_timebase_init);
+   if (pfn_os_sync_wait && pfn_os_sync_wake && !getenv("NPT_DISABLE_PRIVATE_WAKE"))
+      atomic_store_explicit(&ring->private_wake, true, memory_order_release);
+#endif
+   atomic_store_explicit(&ring->started, true, memory_order_release);
    ret = thrd_create(&ring->thread, npt_ring_thread, ring);
    if (ret != thrd_success)
-      ring->started = false;
+      atomic_store_explicit(&ring->started, false, memory_order_release);
 }
 
 bool
@@ -586,11 +794,15 @@ npt_ring_stop(struct npt_ring *ring)
       mtx_unlock(&ring->mutex);
       return false;
    }
-   ring->started = false;
-   /* Broadcast: the ring thread and any wait_virtqueue_seqno waiter
-    * both have to observe the cleared started flag. */
+   atomic_store_explicit(&ring->started, false, memory_order_release);
+   /* Broadcast: any wait_virtqueue_seqno waiter (and condvar fallback)
+    * observes the cleared started flag. */
    cnd_broadcast(&ring->cond);
    mtx_unlock(&ring->mutex);
+#if defined(__APPLE__)
+   if (atomic_load_explicit(&ring->private_wake, memory_order_acquire))
+      npt_ring_private_wake_host(ring, NPT_RING_WAKE_NOTIFY);
+#endif
 
    thrd_join(ring->thread, NULL);
 
@@ -600,6 +812,12 @@ npt_ring_stop(struct npt_ring *ring)
 void
 npt_ring_notify(struct npt_ring *ring)
 {
+#if defined(__APPLE__)
+   if (atomic_load_explicit(&ring->private_wake, memory_order_acquire)) {
+      npt_ring_private_wake_host(ring, NPT_RING_WAKE_NOTIFY);
+      return;
+   }
+#endif
    mtx_lock(&ring->mutex);
    ring->pending_notify = true;
    cnd_broadcast(&ring->cond);
@@ -609,10 +827,27 @@ npt_ring_notify(struct npt_ring *ring)
 void
 npt_ring_notify_feedback(struct npt_ring *ring)
 {
+#if defined(__APPLE__)
+   if (atomic_load_explicit(&ring->private_wake, memory_order_acquire)) {
+      npt_ring_private_wake_host(ring, NPT_RING_WAKE_FEEDBACK);
+      return;
+   }
+#endif
    mtx_lock(&ring->mutex);
    ring->feedback_notify = true;
    cnd_broadcast(&ring->cond);
    mtx_unlock(&ring->mutex);
+}
+
+void
+npt_ring_stamp_alive(struct npt_ring *ring)
+{
+   if (ring->control.heartbeat) {
+      atomic_store_explicit(ring->control.heartbeat, ++ring->heartbeat_seq,
+                            memory_order_release);
+   } else {
+      npt_ring_set_status_bits(ring, NPT_RING_STATUS_ALIVE_BIT);
+   }
 }
 
 void
@@ -621,6 +856,10 @@ npt_ring_wake(struct npt_ring *ring)
    mtx_lock(&ring->mutex);
    cnd_broadcast(&ring->cond);
    mtx_unlock(&ring->mutex);
+#if defined(__APPLE__)
+   if (atomic_load_explicit(&ring->private_wake, memory_order_acquire))
+      npt_ring_private_wake_host(ring, NPT_RING_WAKE_NOTIFY);
+#endif
 }
 
 bool
@@ -775,9 +1014,10 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
    mtx_lock(&ctx->ring_mutex);
    if (cmd->monitor_report_period_us) {
       ring->monitor = true;
-      npt_ring_set_status_bits(ring, NPT_RING_STATUS_ALIVE_BIT);
+      npt_ring_stamp_alive(ring);
    }
    list_addtail(&ring->head, &ctx->rings);
+   npt_context_on_ring_added_locked(ctx);
    mtx_unlock(&ctx->ring_mutex);
 
    if (cmd->monitor_report_period_us &&
@@ -790,6 +1030,8 @@ npt_ring_create_from_cmd(struct npt_context *ctx,
       npt_log("create_ring: failed to start ring monitor for ring %"
               PRIu64, cmd->ring_id);
       mtx_lock(&ctx->ring_mutex);
+      if (ctx->ring_count > 0)
+         ctx->ring_count--;
       npt_ring_destroy(ring);
       mtx_unlock(&ctx->ring_mutex);
       return false;
@@ -822,6 +1064,8 @@ npt_ring_destroy_by_id(struct npt_context *ctx, uint64_t ring_id)
 
    /* Re-take for the list_del() inside destroy. */
    mtx_lock(&ctx->ring_mutex);
+   if (ctx->ring_count > 0)
+      ctx->ring_count--;
    npt_ring_destroy(ring);
    mtx_unlock(&ctx->ring_mutex);
    return true;

@@ -206,6 +206,8 @@ npt_gsc_wsi_thread(LPVOID arg)
                npt_wine_unixlib_close(e->wait_fence_fd);
             if (e->token)
                npt_event_release_token(dev, e->token);
+            if (e->has_gate_ring)
+               npt_event_gate_release_ring(dev, e->gate_ring_idx);
             c->wsi_head++;
             npt_gsc_frame_latency_release(c);
          }
@@ -227,6 +229,8 @@ npt_gsc_wsi_thread(LPVOID arg)
       mtx_unlock(&c->wsi_mutex);
       if (entry.token)
          npt_event_release_token(dev, entry.token);
+      if (entry.has_gate_ring)
+         npt_event_gate_release_ring(dev, entry.gate_ring_idx);
       npt_gsc_frame_latency_release(c);
    }
    return 0;
@@ -271,24 +275,31 @@ npt_gsc_wsi_stop(struct npt_guest_swapchain_common *c, bool shutting_down)
 }
 
 void
-npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
-                 int wait_fence_fd, uint64_t token, uint32_t sync_interval)
+npt_gsc_wsi_push2(struct npt_guest_swapchain_common *c,
+                  const struct npt_gsc_present_entry *entry)
 {
    mtx_lock(&c->wsi_mutex);
    /* The latency ring caps in-flight presents below the queue size;
     * blocking here is defensive (resize transitions). */
    while ((c->wsi_tail - c->wsi_head) >= NPT_SC_WSI_QUEUE_SIZE)
       cnd_wait(&c->wsi_cond, &c->wsi_mutex);
-   c->wsi_queue[c->wsi_tail % NPT_SC_WSI_QUEUE_SIZE] =
-      (struct npt_gsc_present_entry){
-         .image_index = image_index,
-         .wait_fence_fd = wait_fence_fd,
-         .token = token,
-         .sync_interval = sync_interval,
-      };
+   c->wsi_queue[c->wsi_tail % NPT_SC_WSI_QUEUE_SIZE] = *entry;
    c->wsi_tail++;
    cnd_signal(&c->wsi_cond);
    mtx_unlock(&c->wsi_mutex);
+}
+
+void
+npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
+                 int wait_fence_fd, uint64_t token, uint32_t sync_interval)
+{
+   struct npt_gsc_present_entry entry = {
+      .image_index = image_index,
+      .wait_fence_fd = wait_fence_fd,
+      .token = token,
+      .sync_interval = sync_interval,
+   };
+   npt_gsc_wsi_push2(c, &entry);
 }
 
 /* ------------------------------------------------------------------ */
@@ -354,8 +365,13 @@ void
 npt_gsc_release_pool(struct npt_guest_swapchain_common *c)
 {
    struct npt_device *dev = c->com->base.device;
-   for (uint32_t i = 0; i < NPT_SC_PRESENT_IMAGES; i++)
+   for (uint32_t i = 0; i < NPT_SC_PRESENT_IMAGES; i++) {
       npt_gsc_release_held(dev, &c->present_tex[i], &c->present_tex_id[i]);
+      if (c->present_blob_res_id[i]) {
+         npt_renderer_destroy_host_blob(dev->renderer, c->present_blob_res_id[i]);
+         c->present_blob_res_id[i] = 0;
+      }
+   }
 }
 
 /* Stop the workers, drop the latency ring, and destroy the WSI
@@ -417,7 +433,8 @@ npt_gsc_wsi_bringup(struct npt_guest_swapchain_common *c, uint32_t fmt)
 
       /* Page-align defensively; the blob create is page-granular. */
       const uint64_t size = (exp.allocation_size + 4095u) & ~4095ull;
-      fds[i] = npt_renderer_create_host_blob(renderer, exp.blob_id, size);
+      fds[i] = npt_renderer_create_host_blob(renderer, exp.blob_id, size,
+                                             &c->present_blob_res_id[i]);
       if (fds[i] < 0) {
          npt_log("%s: blob claim failed for image %u", c->tag, i);
          goto fail;
@@ -471,7 +488,11 @@ void
 npt_gsc_reuse_gate(struct npt_guest_swapchain_common *c, uint32_t image)
 {
    if (atomic_load(&c->image_inflight[image]) != 0) {
-      ULONGLONG deadline = GetTickCount64() + NPT_SC_REUSE_WAIT_MS;
+      const DWORD budget_ms =
+         (c->occluded_streak >= NPT_SC_OCCLUDED_STREAK ||
+          (c->hwnd && IsIconic(c->hwnd)))
+            ? 33u : NPT_SC_REUSE_WAIT_MS;
+      ULONGLONG deadline = GetTickCount64() + budget_ms;
       while (atomic_load(&c->image_inflight[image]) != 0) {
          ULONGLONG now = GetTickCount64();
          if (now >= deadline)

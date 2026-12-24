@@ -14,6 +14,9 @@
 #ifndef _WIN32
 #include <errno.h>
 #include <sys/resource.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -39,8 +42,10 @@ npt_ring_notify(struct npt_ring *ring);
 /* buffer_size >> NPT_RING_DIRECT_ORDER threshold. */
 #define NPT_RING_DIRECT_ORDER 4u
 
-/* Grows on demand, up to NPT_RING_UPLOAD_MAX_SIZE. */
+/* Grows on demand up to NPT_RING_UPLOAD_MAX_SIZE; oversized upload shmems
+ * (> STEADY_MAX) shrink back once drained so bursts don't stay pinned. */
 #define NPT_RING_UPLOAD_INITIAL_SIZE (1u << 20)
+#define NPT_RING_UPLOAD_STEADY_MAX   (8u << 20)
 
 /* The reusable upload shmem doubles up to this and is then kept for the
  * ring's lifetime, so this is what one ring holds on to.  128 MiB still
@@ -109,13 +114,85 @@ npt_detect_wc_atomic_ok(void)
 }
 
 /*
- * Adaptive backoff with watchdog.  After warn_order iters, check the
- * ring's ALIVE bit (host sets every NPT_RING_WATCHDOG_REPORT_PERIOD_US);
- * too many misses = host wedged.  `ring` may be NULL when the watchdog
- * isn't wanted (pre-shmem-map paths).
+ * Adaptive backoff with per-wait watchdog state (matching fxgl#194).
+ * After warn_order iters, check the ring's ALIVE bit (host sets every
+ * NPT_RING_WATCHDOG_REPORT_PERIOD_US); too many misses = host wedged.
+ * `ring` may be NULL when the watchdog isn't wanted.
  */
+struct npt_ring_relax_state {
+   uint32_t iter;
+   uint64_t last_heartbeat_seq;
+   int64_t last_heartbeat_ns;
+   uint32_t missed_heartbeats;
+};
+
 static void
-npt_ring_relax(struct npt_ring *ring, uint32_t *iter)
+npt_ring_watchdog_poll_locked(struct npt_ring *ring, int64_t now)
+{
+   const uint64_t hb = ring->heartbeat
+      ? atomic_load_explicit(ring->heartbeat, memory_order_acquire)
+      : 0ull;
+   if (hb != 0ull) {
+      if (hb != ring->last_host_heartbeat) {
+         ring->last_host_heartbeat = hb;
+         atomic_fetch_add_explicit(&ring->watchdog_heartbeat_seq, 1u,
+                                   memory_order_release);
+         atomic_store_explicit(&ring->watchdog_last_clear_ns, now,
+                               memory_order_release);
+      } else if (atomic_load_explicit(&ring->watchdog_last_clear_ns,
+                                      memory_order_acquire) < 0) {
+         atomic_store_explicit(&ring->watchdog_last_clear_ns, now,
+                               memory_order_release);
+      }
+      return;
+   }
+
+   const uint32_t owned_status =
+      atomic_load_explicit(ring->status, memory_order_acquire);
+   if (owned_status & NPT_RING_STATUS_ALIVE_BIT) {
+      int wc_ok = atomic_load_explicit(&npt_wc_atomic_ok, memory_order_relaxed);
+      if (unlikely(wc_ok < 0)) {
+         wc_ok = npt_detect_wc_atomic_ok();
+         atomic_store_explicit(&npt_wc_atomic_ok, wc_ok, memory_order_release);
+      }
+      atomic_fetch_add_explicit(&ring->watchdog_heartbeat_seq, 1u,
+                                memory_order_release);
+      if (wc_ok == 1)
+         atomic_fetch_and_explicit(ring->status,
+                                   ~(unsigned)NPT_RING_STATUS_ALIVE_BIT,
+                                   memory_order_seq_cst);
+      atomic_store_explicit(&ring->watchdog_last_clear_ns, now,
+                            memory_order_release);
+   } else if (atomic_load_explicit(&ring->watchdog_last_clear_ns,
+                                   memory_order_acquire) < 0) {
+      atomic_store_explicit(&ring->watchdog_last_clear_ns, now,
+                            memory_order_release);
+   }
+}
+
+static struct npt_ring_relax_state
+npt_ring_relax_init(struct npt_ring *ring)
+{
+   const int64_t now = os_time_get_nano();
+   uint64_t seq = 0;
+   if (ring) {
+      if (mtx_trylock(&ring->watchdog_mutex) == thrd_success) {
+         npt_ring_watchdog_poll_locked(ring, now);
+         mtx_unlock(&ring->watchdog_mutex);
+      }
+      seq = atomic_load_explicit(&ring->watchdog_heartbeat_seq,
+                                 memory_order_acquire);
+   }
+   return (struct npt_ring_relax_state){
+      .iter = 0,
+      .last_heartbeat_seq = seq,
+      .last_heartbeat_ns = now,
+      .missed_heartbeats = 0,
+   };
+}
+
+static void
+npt_ring_relax(struct npt_ring *ring, struct npt_ring_relax_state *state)
 {
    /* busy_wait_order=8 (256 yields) hides a virtio-gpu HOST3D blob
     * page-staleness race: each yield is a scheduler slice for the
@@ -127,64 +204,64 @@ npt_ring_relax(struct npt_ring *ring, uint32_t *iter)
    const uint32_t warn_order = 12;
    const uint32_t max_misses = 3;
 
-   (*iter)++;
-   if (*iter < (1u << busy_wait_order)) {
+   state->iter++;
+   if (state->iter < (1u << busy_wait_order)) {
       thrd_yield();
    } else {
-      const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+      const uint32_t shift = util_last_bit(state->iter) - busy_wait_order - 1;
       npt_relax_sleep_us(base_sleep_us << shift);
    }
 
-   if (ring && *iter >= (1u << warn_order) &&
-       !(*iter & ((1u << warn_order) - 1))) {
+   if (ring && state->iter >= (1u << warn_order) &&
+       !(state->iter & ((1u << warn_order) - 1))) {
       const uint32_t status =
          atomic_load_explicit(ring->status, memory_order_seq_cst);
       if (status & NPT_RING_STATUS_FATAL_BIT)
          return;
 
-      if (status & NPT_RING_STATUS_ALIVE_BIT) {
-         /* Clearing ALIVE (so a host re-set is detectable) is the ring's only
-          * atomic RMW.  Skip it where WC atomics fault -- emulated x86-on-ARM
-          * and every ARM64 flavor, per npt_detect_wc_atomic_ok.  With nothing
-          * clearing ALIVE, the wedge report below stops firing once the host
-          * has set it, leaving only the "host never came alive" case.  Native
-          * x86 keeps the full watchdog. */
-         if (atomic_load_explicit(&npt_wc_atomic_ok, memory_order_relaxed) == 1)
-            atomic_fetch_and_explicit(ring->status,
-                                      ~(unsigned)NPT_RING_STATUS_ALIVE_BIT,
-                                      memory_order_seq_cst);
-         ring->watchdog_misses = 0;
-      } else {
-         if (++ring->watchdog_misses >= max_misses) {
-            /* Soft-abort: log instead of abort() so a developer can
-             * attach a debugger to the wedged host render server.
-             * Per-call-site (no static once-flag) so a deadlock that
-             * advances multiple call sites is observable. */
-            const uint32_t head =
-               atomic_load_explicit(ring->head, memory_order_acquire);
-            const uint32_t tail =
-               atomic_load_explicit(ring->tail, memory_order_acquire);
-            npt_log("watchdog: ring %llu wedged after %u iters, head=%u tail=%u cur=%u "
-                    "status=0x%x is_tls=%d",
-                    (unsigned long long)ring->id, *iter, head, tail,
-                    npt_ring_seqno_now(ring), status,
-                    (int)ring->is_tls_ring);
-            /* Distinguish a wedged host from a torn-down mapping: the
-             * host-written words (head, status) reading 0 while our
-             * local cur is far ahead means the blob mapping was
-             * replaced by the zero page (WDDM TDR removed the D3DKMT
-             * device).  A live-but-slow host would still show ALIVE
-             * being re-set between misses.  Mark the renderer lost so
-             * every wait loop bails instead of spinning on zeros. */
-            if (head == 0 && status == 0 && npt_ring_seqno_now(ring) != 0 &&
-                ring->renderer && !npt_renderer_is_lost(ring->renderer)) {
-               npt_log("watchdog: ring %llu mapping reads as zero page -- "
-                       "device removed; marking renderer lost",
-                       (unsigned long long)ring->id);
-               npt_renderer_set_lost(ring->renderer);
-            }
-            ring->watchdog_misses = 0;
+      const int64_t now = os_time_get_nano();
+      const int64_t period_ns =
+         (int64_t)NPT_RING_WATCHDOG_REPORT_PERIOD_US * 1000ll;
+      if (mtx_trylock(&ring->watchdog_mutex) == thrd_success) {
+         npt_ring_watchdog_poll_locked(ring, now);
+         mtx_unlock(&ring->watchdog_mutex);
+      }
+
+      const bool alive_bit = (status & NPT_RING_STATUS_ALIVE_BIT) != 0;
+      const uint64_t cur_seq =
+         atomic_load_explicit(&ring->watchdog_heartbeat_seq,
+                              memory_order_acquire);
+      if (alive_bit || cur_seq != state->last_heartbeat_seq) {
+         state->last_heartbeat_seq = cur_seq;
+         state->last_heartbeat_ns = now;
+         state->missed_heartbeats = 0;
+      } else if (now - state->last_heartbeat_ns >= period_ns) {
+         state->missed_heartbeats++;
+         state->last_heartbeat_ns = now;
+      }
+
+      const int64_t last_clear =
+         atomic_load_explicit(&ring->watchdog_last_clear_ns,
+                              memory_order_acquire);
+      const bool timed_out = last_clear >= 0 && (now - last_clear) >= period_ns;
+      if (timed_out && state->missed_heartbeats >= max_misses) {
+         const uint32_t head =
+            atomic_load_explicit(ring->head, memory_order_acquire);
+         const uint32_t tail =
+            atomic_load_explicit(ring->tail, memory_order_acquire);
+         const uint32_t cur = npt_ring_seqno_now(ring);
+         npt_log("watchdog: ring %llu wedged after %u iters, head=%u tail=%u cur=%u "
+                 "status=0x%x is_tls=%d",
+                 (unsigned long long)ring->id, state->iter, head, tail, cur, status,
+                 (int)ring->is_tls_ring);
+         if (head == 0 && status == 0 && cur != 0 &&
+             ring->renderer && !npt_renderer_is_lost(ring->renderer)) {
+            npt_log("watchdog: ring %llu mapping reads as zero page -- "
+                    "device removed; marking renderer lost",
+                    (unsigned long long)ring->id);
+            npt_renderer_set_lost(ring->renderer);
          }
+         state->missed_heartbeats = 0;
       }
    }
 }
@@ -231,7 +308,7 @@ npt_ring_get_layout(size_t buf_size, size_t extra_size,
    layout->tail_offset = 128;
    layout->status_offset = 256;
    /* In the gap between status and the buffer, apart from the words the
-    * host writes there. */
+    * host writes there (heartbeat sits at 320 before buffer). */
    layout->workaround_offset = layout->status_offset + 32;
    layout->buffer_offset = 384;
    layout->buffer_size = buf_size;
@@ -480,11 +557,11 @@ npt_ring_reserve_locked(struct npt_ring *ring, uint32_t size,
 
    /* Wait with adaptive backoff -- raw thrd_yield burns CPU when the host
     * falls behind. */
-   uint32_t iter = 0;
+   struct npt_ring_relax_state rstate = npt_ring_relax_init(ring);
    bool ok = false;
    while (!(npt_ring_load_status(ring) & NPT_RING_STATUS_FATAL_BIT) &&
-          !npt_ring_renderer_lost(ring, iter)) {
-      if (iter && (iter & 0x7fff) == 0) {
+          !npt_ring_renderer_lost(ring, rstate.iter)) {
+      if (rstate.iter && (rstate.iter & 0x7fff) == 0) {
          const uint64_t rsv =
             atomic_load_explicit(&ring->rsv, memory_order_relaxed);
          npt_log("reserve: ring %llu size=%u head=%u tail=%u cur=%u ticket=%u published=%u iter=%u",
@@ -492,9 +569,9 @@ npt_ring_reserve_locked(struct npt_ring *ring, uint32_t size,
                  atomic_load_explicit(ring->tail, memory_order_acquire),
                  (uint32_t)rsv, (uint32_t)(rsv >> 32),
                  atomic_load_explicit(&ring->pub_ticket, memory_order_relaxed),
-                 iter);
+                 rstate.iter);
       }
-      npt_ring_relax(ring, &iter);
+      npt_ring_relax(ring, &rstate);
       if (npt_ring_try_reserve(ring, size, out_cur, out_ticket)) {
          ok = true;
          break;
@@ -502,7 +579,7 @@ npt_ring_reserve_locked(struct npt_ring *ring, uint32_t size,
    }
    atomic_fetch_sub_explicit(&ring->lock_wanted, 1, memory_order_relaxed);
    if (ok)
-      npt_profile_record_full_wait(&ring->profile, iter);
+      npt_profile_record_full_wait(&ring->profile, rstate.iter);
    return ok;
 }
 
@@ -860,9 +937,37 @@ npt_ring_send_com_release(struct npt_device *dev, uint64_t host_id)
    npt_ring_unlock_and_notify(primary);
 }
 
+#if defined(__APPLE__) && !defined(_WIN32)
+typedef int (*npt_os_sync_wake_fn)(void *, size_t, uint32_t);
+static npt_os_sync_wake_fn npt_guest_pfn_wake;
+static atomic_int npt_guest_wake_once = 0;
+
+static void
+npt_guest_resolve_wake(void)
+{
+   npt_guest_pfn_wake =
+      (npt_os_sync_wake_fn)(uintptr_t)dlsym(RTLD_DEFAULT,
+                                            "os_sync_wake_by_address_any");
+}
+#endif
+
 static void
 npt_ring_notify(struct npt_ring *ring)
 {
+#if defined(__APPLE__) && !defined(_WIN32)
+   if (npt_ring_load_status(ring) & NPT_RING_STATUS_SHARED_WAKE_BIT) {
+      NPT_CALL_ONCE(npt_guest_wake_once, npt_guest_resolve_wake());
+      if (npt_guest_pfn_wake) {
+         int rc = npt_guest_pfn_wake((void *)(uintptr_t)ring->tail,
+                                     sizeof(uint32_t), 1u);
+         if (rc >= 0)
+            return;
+         if (errno == ENOENT &&
+             !(npt_ring_load_status(ring) & NPT_RING_STATUS_IDLE_BIT))
+            return;
+      }
+   }
+#endif
    struct npt_cmd_notify_ring cmd;
    memset(&cmd, 0, sizeof(cmd));
    cmd.header.cmd_type = NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RING,
@@ -889,6 +994,12 @@ npt_ring_seqno_status(const struct npt_ring *ring, uint32_t seqno)
    return (int32_t)(npt_ring_load_head(ring) - seqno) >= 0;
 }
 
+bool
+npt_ring_seqno_reached(const struct npt_ring *ring, uint32_t seqno)
+{
+   return ring ? npt_ring_seqno_status(ring, seqno) : true;
+}
+
 void
 npt_ring_wait_all(struct npt_ring *ring)
 {
@@ -899,18 +1010,18 @@ npt_ring_wait_all(struct npt_ring *ring)
     * and the submitter's own sync-reply wait still gets watchdog
     * coverage. */
    const uint32_t target = npt_ring_seqno_now(ring);
-   uint32_t iter = 0;
+   struct npt_ring_relax_state rstate = npt_ring_relax_init(NULL);
    while (!npt_ring_seqno_status(ring, target)) {
       const uint32_t status = npt_ring_load_status(ring);
       if (status & NPT_RING_STATUS_FATAL_BIT)
          return;
-      if (npt_ring_renderer_lost(ring, iter))
+      if (npt_ring_renderer_lost(ring, rstate.iter))
          return;
       /* The ALIVE watchdog is off here (NULL relax; see comment
        * above), which made a TDR mapping-teardown a SILENT hang.
        * Run the zero-page check directly at the same cadence the
        * watchdog would. */
-      if (iter && (iter & 0x3fff) == 0 && npt_ring_seqno_now(ring) != 0 &&
+      if (rstate.iter && (rstate.iter & 0x3fff) == 0 && npt_ring_seqno_now(ring) != 0 &&
           npt_ring_load_head(ring) == 0 &&
           npt_ring_load_status(ring) == 0 && ring->renderer) {
          npt_log("wait_all: ring %llu mapping reads as zero page -- "
@@ -922,17 +1033,17 @@ npt_ring_wait_all(struct npt_ring *ring)
       /* The watchdog is disabled on this wait, so report progress here
        * instead; a set IDLE bit while still stuck is the fingerprint of a
        * missed notify (host parked with work already published). */
-      if (iter && (iter & 0x7fff) == 0) {
+      if (rstate.iter && (rstate.iter & 0x7fff) == 0) {
          const uint32_t head =
             atomic_load_explicit(ring->head, memory_order_acquire);
          npt_log("wait_all: ring %llu target=%u head=%u cur=%u status=0x%x "
                  "iter=%u%s",
                  (unsigned long long)ring->id, target, head,
-                 npt_ring_seqno_now(ring), status, iter,
+                 npt_ring_seqno_now(ring), status, rstate.iter,
                  (status & NPT_RING_STATUS_IDLE_BIT)
                     ? " HOST-IDLE (missed notify?)" : "");
       }
-      npt_ring_relax(NULL, &iter);
+      npt_ring_relax(NULL, &rstate);
    }
 }
 
@@ -943,26 +1054,26 @@ npt_ring_wait_seqno(struct npt_ring *ring, uint32_t seqno)
     * bookkeeping that reconciles the guest VMA with the host memfd
     * pages -- without that, reads after head-advance can see stale
     * bytes. */
-   uint32_t iter = 0;
+   struct npt_ring_relax_state rstate = npt_ring_relax_init(ring);
    while (!npt_ring_seqno_status(ring, seqno)) {
       if (npt_ring_load_status(ring) & NPT_RING_STATUS_FATAL_BIT)
-         return iter;
-      if (npt_ring_renderer_lost(ring, iter))
-         return iter;
+         return rstate.iter;
+      if (npt_ring_renderer_lost(ring, rstate.iter))
+         return rstate.iter;
       /* Log once per ~32k iters so a wedged caller's target seqno is
        * recoverable from the log alongside the ring's own watchdog. */
-      if (iter && (iter & 0x7fff) == 0) {
+      if (rstate.iter && (rstate.iter & 0x7fff) == 0) {
          const uint32_t head =
             atomic_load_explicit(ring->head, memory_order_acquire);
          const uint32_t tail =
             atomic_load_explicit(ring->tail, memory_order_acquire);
          npt_log("wait_seqno: ring %llu target=%u head=%u tail=%u cur=%u iter=%u",
                  (unsigned long long)ring->id, seqno, head, tail,
-                 npt_ring_seqno_now(ring), iter);
+                 npt_ring_seqno_now(ring), rstate.iter);
       }
-      npt_ring_relax(ring, &iter);
+      npt_ring_relax(ring, &rstate);
    }
-   return iter;
+   return rstate.iter;
 }
 
 /* Wait for the host to consume past the last EXECUTE on this ring
@@ -1035,10 +1146,25 @@ npt_ring_upload_reserve_locked(struct npt_ring *ring, uint32_t size,
       return npt_ring_upload_oneshot_locked(ring, aligned, out_offset,
                                             out_fresh);
 
+   if (ring->upload_shmem &&
+       ring->upload_size > NPT_RING_UPLOAD_STEADY_MAX &&
+       aligned <= NPT_RING_UPLOAD_STEADY_MAX &&
+       (npt_ring_seqno_status(ring, ring->upload_horizon_seqno) ||
+        ring->upload_used + aligned > ring->upload_size)) {
+      /* Shrink an oversized upload shmem back to STEADY_MAX once the host has
+       * finished consuming the large burst. */
+      if (!npt_ring_seqno_status(ring, ring->upload_horizon_seqno))
+         npt_ring_wait_upload_drained_locked(ring);
+      npt_renderer_shmem_unref_async(ring->renderer, ring->upload_shmem);
+      ring->upload_shmem = NULL;
+      ring->upload_size = NPT_RING_UPLOAD_STEADY_MAX;
+      ring->upload_used = 0;
+   }
+
    if (!ring->upload_shmem || aligned > ring->upload_size) {
       if (ring->upload_shmem) {
          npt_ring_wait_upload_drained_locked(ring);
-         npt_renderer_shmem_unref(ring->renderer, ring->upload_shmem);
+         npt_renderer_shmem_unref_async(ring->renderer, ring->upload_shmem);
          ring->upload_shmem = NULL;
       }
       /* Powers of two from 1 MiB: stops at NPT_RING_UPLOAD_MAX_SIZE. */
@@ -1340,7 +1466,8 @@ npt_ring_submit_command_init(struct npt_ring *ring,
    submit->reply_size = reply_size;
    submit->enc.cur = (uint8_t *)cmd_data;
    submit->enc.end = (uint8_t *)cmd_data + cmd_size;
-   memset(&submit->dec, 0, sizeof(submit->dec));
+   if (unlikely(reply_size))
+      memset(&submit->dec, 0, sizeof(submit->dec));
    submit->reply_shmem = NULL;
    submit->reply_offset = 0;
    submit->seqno = 0;
@@ -1529,6 +1656,8 @@ npt_ring_create(struct npt_device *device,
    /* Host writes the backend workaround-flags word here once at ring create. */
    ring->wa_word =
       (const volatile atomic_uint *)(base + layout->workaround_offset);
+   ring->heartbeat =
+      (const volatile _Atomic uint64_t *)(base + NPT_RING_HEARTBEAT_OFFSET);
    ring->buffer = base + layout->buffer_offset;
    ring->extra = base + layout->extra_offset;
 
@@ -1540,16 +1669,8 @@ npt_ring_create(struct npt_device *device,
    atomic_store_explicit((volatile atomic_uint *)ring->head, 0, memory_order_relaxed); /* clang: head is const for the guest */
    atomic_store_explicit(ring->tail, 0, memory_order_relaxed);
    atomic_store_explicit(ring->status, 0, memory_order_relaxed);
-
-   /* Detect once whether atomic RMWs work on the WC ring shmem here; gates the
-    * watchdog's ALIVE clear -- see npt_detect_wc_atomic_ok. */
-   if (atomic_load_explicit(&npt_wc_atomic_ok, memory_order_acquire) < 0) {
-      const int ok = npt_detect_wc_atomic_ok();
-      atomic_store_explicit(&npt_wc_atomic_ok, ok, memory_order_release);
-      npt_log("ring WC-atomic support -> %s",
-              ok ? "yes (native x86)"
-                 : "no -- watchdog ALIVE-clear disabled");
-   }
+   atomic_store_explicit((volatile _Atomic uint64_t *)ring->heartbeat, 0,
+                         memory_order_relaxed);
 
    atomic_store_explicit(&ring->rsv, 0, memory_order_relaxed);
    atomic_store_explicit(&ring->head_seen, 0, memory_order_relaxed);
@@ -1560,6 +1681,10 @@ npt_ring_create(struct npt_device *device,
    atomic_store_explicit(&ring->pub_lock, 0, memory_order_relaxed);
    atomic_store_explicit(&ring->pub_ticket, 0, memory_order_relaxed);
    npt_ring_lock_init(&ring->lock);
+   mtx_init(&ring->watchdog_mutex, mtx_plain);
+   atomic_init(&ring->watchdog_heartbeat_seq, 0);
+   atomic_init(&ring->watchdog_last_clear_ns, -1);
+   ring->last_host_heartbeat = 0;
 
    npt_shmem_pool_init(&ring->reply_pool, NPT_RING_REPLY_POOL_MIN_SIZE);
 
@@ -1645,5 +1770,6 @@ npt_ring_destroy(struct npt_ring *ring)
       npt_renderer_shmem_unref(ring->renderer, ring->upload_oneshot);
    npt_shmem_pool_fini(ring->renderer, &ring->reply_pool);
    npt_profile_unregister_ring(ring);
+   mtx_destroy(&ring->watchdog_mutex);
    free(ring);
 }

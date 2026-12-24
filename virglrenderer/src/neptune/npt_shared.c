@@ -72,7 +72,10 @@ npt_shared_dxgi_to_virgl_format(uint32_t dxgi_format)
 /* Every peer that builds or reads the POD declares the same version, and
  * an import refuses a handle whose version differs rather than read a
  * layout it does not have. */
-#define NPT_DARWIN_SHARED_HANDLE_VERSION  2u
+#define NPT_DARWIN_SHARED_HANDLE_VERSION     2u
+#define NPT_DARWIN_SHARED_HANDLE_VERSION_V3  3u
+#define NPT_DARWIN_SHARED_FLAG_IOSURFACE     (1u << 0)
+#define NPT_DARWIN_SHARED_FLAG_SHARED_EVENT  (1u << 1)
 struct npt_darwin_shared_texture {
    uint32_t magic;
    uint32_t version;
@@ -86,6 +89,13 @@ struct npt_darwin_shared_texture {
    uint64_t offset;        /* byte offset of the surface within fd (a
                             * surface placed in a shared heap is a window
                             * into the heap's one object); 0 otherwise */
+};
+struct npt_darwin_shared_texture_v3 {
+   struct npt_darwin_shared_texture base;
+   uint32_t iosurface_id;
+   uint32_t iosurface_mach_port;
+   uint32_t shared_event_mach_port;
+   uint32_t flags;
 };
 #endif
 
@@ -178,8 +188,18 @@ npt_shared_export_blob(struct npt_context *ctx, uint64_t texture_id,
    const struct npt_darwin_shared_texture *desc =
       (const struct npt_darwin_shared_texture *)(uintptr_t)handle;
    if (desc->magic != NPT_DARWIN_SHARED_TEXTURE_MAGIC ||
-       desc->version != NPT_DARWIN_SHARED_HANDLE_VERSION || desc->fd < 0) {
+       (desc->version != NPT_DARWIN_SHARED_HANDLE_VERSION &&
+        desc->version != NPT_DARWIN_SHARED_HANDLE_VERSION_V3)) {
       npt_log("shared: export: blob_id %" PRIu64 " bad descriptor", blob_id);
+      return NPT_E_FAIL;
+   }
+   /* Virtio-gpu blob export requires an shm fd; V3 descriptors without a
+    * valid fd remain backend-owned IOSurface handles and cannot be exported
+    * as fds here. Any V3 Mach ports stay owned by the exporting texture. */
+   if (desc->fd < 0) {
+      npt_log("shared: export: blob_id %" PRIu64
+              " descriptor v%u has no shm fd (fd=%d)",
+              blob_id, desc->version, desc->fd);
       return NPT_E_FAIL;
    }
 

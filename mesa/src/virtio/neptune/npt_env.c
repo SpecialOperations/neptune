@@ -67,6 +67,9 @@ npt_env_init_impl(void)
 
    npt_env.max_frame_latency =
       parse_clamped_u32("NPT_MAX_FRAME_LATENCY", 0u, 1u, 3u);
+   atomic_store_explicit(&npt_env.trace_staging_budget,
+      (int)parse_clamped_u32("NPT_TRACE_STAGING", 0u, 0u, 1000000u),
+      memory_order_relaxed);
 }
 
 static _Atomic int g_npt_env_init_state;

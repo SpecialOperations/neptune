@@ -31,6 +31,7 @@
 #include "npt_env.h"
 #include "npt_profile.h"
 #include "npt_renderer.h"
+#include "npt_overrides.h"
 #include "npt_ring.h"
 #include "npt_shared_texture.h"
 #include "npt_swapchain_common.h"
@@ -261,39 +262,25 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
     * the host renderer is still writing (cross-VM dmabuf has no
     * implicit reservation sync). */
    int wait_fence_fd = -1;
-   uint64_t token = 0;
    uint64_t value = 0;
+   bool has_gate_ring = false;
+   uint32_t gate_ring_idx = 0;
    if (!s->no_gpu_fence) {
       value = ++s->fence_value;
-      /* Signal on the DC ring, after the copy, before the Flush, so
-       * the fence signals only once the copy's GPU work retires. */
+      /* Signal flushes the copy command buffer and signals the fence once
+       * the copy's GPU work retires; a separate Flush is redundant. */
       npt_async_ID3D11DeviceContext4_Signal(ring, s->dc4_id,
                                             (ID3D11Fence *)s->fence, value);
+   } else {
+      npt_async_ID3D11DeviceContext_Flush(ring, s->dc_id);
    }
-
-   /* Nothing else flushes on present, and the X server samples the
-    * dmabuf directly: an unflushed frame would sit in the host D3D
-    * command buffer forever.  Flush also submits the fence signal. */
-   npt_async_ID3D11DeviceContext_Flush(ring, s->dc_id);
+   npt_defer_on_gpu_sync();
 
    if (!s->no_gpu_fence) {
-      token = npt_gsc_make_token();
-      /* REGISTER + ARM ride the method ring ahead of the
-       * SetEventOnCompletion below, so the host decodes them first: its
-       * hEvent -> eventfd substitution only fires once the token's proxy
-       * exists (else the raw token passes through as a bogus HANDLE). */
-      wait_fence_fd = npt_event_arm_token_fd(dev, token);
-      if (wait_fence_fd < 0) {
-         token = 0;  /* arm failed: self-released */
-      } else {
-         /* SetEventOnCompletion on the same ring the arm used (method
-          * ring): fence completion -> SetEvent(proxy eventfd) ->
-          * ring_idx retire -> guest sync_file signals.  Order vs the
-          * DC-ring Signal is immaterial (D3D fences fire immediately
-          * if already past the value). */
-         npt_async_ID3D11Fence_SetEventOnCompletion(
-            npt_device_method_ring(dev), s->fence_id, value,
-            (HANDLE)(uintptr_t)token);
+      wait_fence_fd = npt_event_gate_arm_fd(dev, s->fence_id, value,
+                                            /*is_d3d11=*/true, &gate_ring_idx);
+      if (wait_fence_fd >= 0) {
+         has_gate_ring = true;
          /* Dup for the latency ring before the worker consumes the
           * original; submit_present_fence must not run twice per
           * frame, so dup rather than re-arm. */
@@ -304,7 +291,15 @@ gsc_present_common(void *self, UINT SyncInterval, UINT Flags)
 
    npt_gsc_display_backpressure_wait(c);
    atomic_fetch_add(&c->image_inflight[i], 1);
-   npt_gsc_wsi_push(c, i, wait_fence_fd, token, SyncInterval);
+   struct npt_gsc_present_entry pentry = {
+      .image_index = i,
+      .wait_fence_fd = wait_fence_fd,
+      .token = 0,
+      .sync_interval = SyncInterval,
+      .has_gate_ring = has_gate_ring,
+      .gate_ring_idx = gate_ring_idx,
+   };
+   npt_gsc_wsi_push2(c, &pentry);
 
    s->next_image = (i + 1) % NPT_SC_PRESENT_IMAGES;
    c->present_count++;

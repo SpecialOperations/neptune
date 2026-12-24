@@ -28,6 +28,7 @@
  *   128: tail (guest writes, host reads)
  *   256: status (host writes, guest reads; NPT_RING_STATUS_*_BIT)
  *   288: workaround flags (host writes once at create; npt_workaround.h)
+ *   320: heartbeat (8B monotonic counter written by host monitor)
  *   384: circular buffer
  *   384 + buffer_size: extra region
  */
@@ -205,6 +206,7 @@ struct npt_ring {
    /* Host-written once at ring create: the backend workaround flags word
     * (NPT_WA_* | NPT_WA_FLAGS_PRESENT). Read by npt_host_workaround_flags(). */
    const volatile atomic_uint *wa_word;
+   const volatile _Atomic uint64_t *heartbeat;
    void *buffer;
    void *extra;
 
@@ -265,10 +267,13 @@ struct npt_ring {
    /* buffer_size >> NPT_RING_DIRECT_ORDER. */
    uint32_t direct_size;
 
-   /* Bumped each time npt_ring_relax sees ALIVE cleared; reset on
-    * ALIVE set.  abort()s if it hits the threshold so a wedged host
-    * fails loudly instead of spinning forever. */
-   uint32_t watchdog_misses;
+   /* Watchdog ownership & shared heartbeat history across concurrent
+    * waiters on the same ring (each waiter tracks its own missed count
+    * against watchdog_heartbeat_seq). */
+   mtx_t watchdog_mutex;
+   _Atomic uint64_t watchdog_heartbeat_seq;
+   _Atomic int64_t watchdog_last_clear_ns;
+   uint64_t last_host_heartbeat;
 
    /* Virtqueue-seqno roundtrip counter.  Minted outside ring->lock, so
     * seqnos can enter the ring out of order; the host stores the maximum
@@ -344,6 +349,10 @@ npt_ring_submit_raw_with_payload(struct npt_ring *ring,
  */
 void
 npt_ring_force_roundtrip(struct npt_ring *ring);
+
+/* Non-blocking check: true once host head has consumed past seqno. */
+bool
+npt_ring_seqno_reached(const struct npt_ring *ring, uint32_t seqno);
 
 /* Yield-heavy poll until head is past seqno.  Returns the relax-
  * iteration count (sync-reply path feeds it to the profiler).

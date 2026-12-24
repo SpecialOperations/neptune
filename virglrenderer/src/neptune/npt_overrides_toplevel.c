@@ -96,13 +96,25 @@ npt_override_D3D11CreateDevice(UNUSED struct npt_dispatch_context *dctx,
       return args->ret;
    }
 
+   UINT flags = args->Flags;
+#ifdef __APPLE__
+   /* Native DXMT does not implement ID3D11VideoDevice, and rejects
+    * ID3D11Device5::CreateFence with E_FAIL whenever
+    * D3D11_CREATE_DEVICE_VIDEO_SUPPORT (0x800) is set on the device.
+    * Media players (e.g. AVProVideo) pass VIDEO_SUPPORT and then create
+    * a D3D11 fence asynchronously; strip VIDEO_SUPPORT on DXMT so
+    * CreateFence succeeds and registers the fence cleanly. */
+   if (lib->backend == NPT_BACKEND_DXMT)
+      flags &= ~0x00000800u;
+#endif
+
    args->ret = lib->pfn_D3D11CreateDevice(
       args->pAdapter,
       args->DriverType,
       /* Software (HMODULE): a host-side module handle would be
        * meaningless to the guest. */
       0,
-      args->Flags,
+      flags,
       args->pFeatureLevels,
       args->FeatureLevels,
       args->SDKVersion,

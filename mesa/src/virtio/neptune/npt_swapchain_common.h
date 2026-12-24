@@ -67,6 +67,8 @@ struct npt_gsc_present_entry {
    int      wait_fence_fd;   /* -1 = unfenced; ownership -> worker */
    uint64_t token;           /* event token to release after present */
    uint32_t sync_interval;   /* the Present's SyncInterval */
+   bool     has_gate_ring;
+   uint32_t gate_ring_idx;
 };
 
 struct npt_guest_swapchain_common {
@@ -97,6 +99,7 @@ struct npt_guest_swapchain_common {
    uint64_t wsi;
    void *present_tex[NPT_SC_PRESENT_IMAGES];
    uint64_t present_tex_id[NPT_SC_PRESENT_IMAGES];
+   uint32_t present_blob_res_id[NPT_SC_PRESENT_IMAGES];
    /* ++ at present, -- per X IDLE_NOTIFY (drain thread). */
    _Atomic uint32_t image_inflight[NPT_SC_PRESENT_IMAGES];
    /* Auto-reset event the drain thread signals on each release so the
@@ -191,6 +194,10 @@ npt_gsc_release_pool(struct npt_guest_swapchain_common *c);
 void
 npt_gsc_wsi_push(struct npt_guest_swapchain_common *c, uint32_t image_index,
                  int wait_fence_fd, uint64_t token, uint32_t sync_interval);
+
+void
+npt_gsc_wsi_push2(struct npt_guest_swapchain_common *c,
+                  const struct npt_gsc_present_entry *entry);
 
 /* ------------------------------------------------------------------ */
 /* present helpers                                                     */

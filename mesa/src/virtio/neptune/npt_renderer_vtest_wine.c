@@ -104,7 +104,7 @@ npt_vtest_shmem_create(struct npt_renderer *r, size_t sz)
    EnterCriticalSection(&v->sock_cs);
    int fd;
    uint32_t rid = npt_vtest_vcmd_resource_create_blob(
-      &v->proto, VCMD_BLOB_TYPE_HOST3D_GUEST, VCMD_BLOB_FLAG_MAPPABLE,
+      &v->proto, VCMD_BLOB_TYPE_HOST3D, VCMD_BLOB_FLAG_MAPPABLE,
       sz, 0, &fd);
    npt_vtest_leave(v);
 
@@ -153,12 +153,13 @@ npt_vtest_shmem_destroy(struct npt_renderer *r, struct npt_renderer_shmem *s)
 
 static int
 npt_vtest_create_host_blob(struct npt_renderer *r,
-                           uint64_t blob_id, uint64_t size)
+                           uint64_t blob_id, uint64_t size,
+                           uint32_t *out_res_id)
 {
    struct npt_vtest *v = (struct npt_vtest *)r;
 
    EnterCriticalSection(&v->sock_cs);
-   int fd;
+   int fd = -1;
    uint32_t res_id = npt_vtest_vcmd_resource_create_blob(
       &v->proto,
       VCMD_BLOB_TYPE_HOST3D,
@@ -166,16 +167,33 @@ npt_vtest_create_host_blob(struct npt_renderer *r,
       size,
       blob_id,
       &fd);
+   if (fd < 0 && res_id != 0)
+      npt_vtest_vcmd_resource_unref(&v->proto, res_id);
    npt_vtest_leave(v);
 
-   (void)res_id;
-
-   if (fd < 0)
+   if (fd < 0) {
+      if (out_res_id)
+         *out_res_id = 0;
       npt_log("create_host_blob: failed for blob_id=%llu", (unsigned long long)blob_id);
-   else
-      npt_debug("create_host_blob: blob_id=%llu -> fd %d", (unsigned long long)blob_id, fd);
+   } else {
+      if (out_res_id)
+         *out_res_id = res_id;
+      npt_debug("create_host_blob: blob_id=%llu res_id=%u -> fd %d",
+                (unsigned long long)blob_id, res_id, fd);
+   }
 
    return fd;
+}
+
+static void
+npt_vtest_destroy_host_blob(struct npt_renderer *r, uint32_t res_id)
+{
+   struct npt_vtest *v = (struct npt_vtest *)r;
+   if (!res_id)
+      return;
+   EnterCriticalSection(&v->sock_cs);
+   npt_vtest_vcmd_resource_unref(&v->proto, res_id);
+   npt_vtest_leave(v);
 }
 
 static bool
@@ -196,25 +214,29 @@ npt_vtest_submit_present_fence(struct npt_renderer *r, uint32_t ring_idx)
 {
    struct npt_vtest *v = (struct npt_vtest *)r;
 
-   const uint32_t batch_count = 1;
    const uint32_t header_words = 1 + 8;
+   struct {
+      uint32_t hdr[VTEST_HDR_SIZE];
+      uint32_t batch_count;
+      struct vcmd_submit_cmd2_batch batch;
+   } pkt;
+   static_assert(sizeof(pkt) ==
+                 sizeof(uint32_t) * (VTEST_HDR_SIZE + 1) +
+                 sizeof(struct vcmd_submit_cmd2_batch),
+                 "present fence packet must have no padding");
 
-   uint32_t hdr[VTEST_HDR_SIZE];
-   hdr[VTEST_CMD_LEN] = header_words;
-   hdr[VTEST_CMD_ID] = VCMD_SUBMIT_CMD2;
-
-   struct vcmd_submit_cmd2_batch batch;
-   memset(&batch, 0, sizeof(batch));
-   batch.flags = VCMD_SUBMIT_CMD2_FLAG_RING_IDX |
-                 VCMD_SUBMIT_CMD2_FLAG_OUT_FENCE_FD;
-   batch.cmd_offset = 0;
-   batch.cmd_size = 0;
-   batch.ring_idx = ring_idx;
+   memset(&pkt, 0, sizeof(pkt));
+   pkt.hdr[VTEST_CMD_LEN] = header_words;
+   pkt.hdr[VTEST_CMD_ID] = VCMD_SUBMIT_CMD2;
+   pkt.batch_count = 1;
+   pkt.batch.flags = VCMD_SUBMIT_CMD2_FLAG_RING_IDX |
+                     VCMD_SUBMIT_CMD2_FLAG_OUT_FENCE_FD;
+   pkt.batch.cmd_offset = 0;
+   pkt.batch.cmd_size = 0;
+   pkt.batch.ring_idx = ring_idx;
 
    EnterCriticalSection(&v->sock_cs);
-   npt_vtest_proto_write(&v->proto, hdr, sizeof(hdr));
-   npt_vtest_proto_write(&v->proto, &batch_count, sizeof(batch_count));
-   npt_vtest_proto_write(&v->proto, &batch, sizeof(batch));
+   npt_vtest_proto_write(&v->proto, &pkt, sizeof(pkt));
    int fd = v->proto.dead
       ? -1 : v->proto.transport->receive_fd(v->proto.transport_ctx);
    npt_vtest_leave(v);
@@ -326,11 +348,15 @@ npt_renderer_create_vtest(void)
    /* The TCP recv already blocks end-to-end. */
    v->base.ops.submit_cmd_sync = npt_vtest_submit_cmd;
    v->base.ops.create_host_blob = npt_vtest_create_host_blob;
+   v->base.ops.destroy_host_blob = npt_vtest_destroy_host_blob;
    v->base.ops.submit_present_fence = npt_vtest_submit_present_fence;
    v->base.ops.check_alive = npt_vtest_check_alive;
    npt_wine_install_wsi_ops(&v->base.ops);
    v->base.shmem_ops.create = npt_vtest_shmem_create;
    v->base.shmem_ops.destroy = npt_vtest_shmem_destroy;
+   /* npt_vtest_shmem_create blocks until the server replies after
+    * npt_context_create_resource has published res_id. */
+   v->base.shmem_create_host_visible = true;
 
    return &v->base;
 }

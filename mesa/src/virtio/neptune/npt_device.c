@@ -308,6 +308,7 @@ npt_device_create(void)
    }
 
    atomic_store(&dev->next_ring_id, 1);
+   atomic_store(&dev->next_obj_id, 1);
    npt_wrapper_cache_init(&dev->wrapper_cache);
 
    mtx_init(&dev->tls_rings_mutex, mtx_plain);
@@ -345,13 +346,14 @@ npt_device_create(void)
    }
 
    npt_shmem_pool_init(&dev->data_pool, NPT_DATA_SHMEM_MIN_ALLOC);
-   npt_shmem_pool_init(&dev->map_pool,  NPT_MAP_POOL_INITIAL_SIZE);
+   npt_shmem_pool_init_reusable(&dev->map_pool, NPT_MAP_POOL_INITIAL_SIZE);
 
    /* Feedback pool is brought up on first CreateQuery / CreateFence. */
    mtx_init(&dev->feedback_pool_init_mutex, mtx_plain);
    atomic_store_explicit(&dev->feedback_pool_inited, false,
                          memory_order_relaxed);
 
+   mtx_init(&dev->staging_pitch_mutex, mtx_plain);
    npt_event_init(dev);
 
    npt_log("Neptune device created successfully");
@@ -391,6 +393,90 @@ npt_device_destroy_drain_wrapper(uint64_t host_id, void *wrapper,
    npt_log("device_destroy: leaked wrapper host_id=0x%" PRIx64
            " pub_ref=%u -- forcing destroy", host_id, pub);
    npt_com_force_destroy(com);
+}
+
+static inline uint32_t
+staging_pitch_hash(uint32_t dimension, uint32_t format,
+                   uint32_t texture_layout,
+                   uint32_t mip_w, uint32_t mip_h, uint32_t mip_d)
+{
+   uint64_t h = ((uint64_t)dimension << 48) ^ ((uint64_t)texture_layout << 32) ^ format;
+   h = (h ^ ((uint64_t)mip_w << 17) ^ ((uint64_t)mip_h << 33) ^ mip_d) * 0x9e3779b97f4a7c15ull;
+   h ^= h >> 30;
+   return (uint32_t)h & (NPT_STAGING_PITCH_CAP - 1u);
+}
+
+bool
+npt_device_lookup_staging_pitch(struct npt_device *dev,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t *out_row_pitch, uint32_t *out_depth_pitch)
+{
+   if (!dev || !dimension || !mip_w || !mip_h || !mip_d)
+      return false;
+   const uint32_t base =
+      staging_pitch_hash(dimension, format, texture_layout, mip_w, mip_h, mip_d);
+   bool hit = false;
+   mtx_lock(&dev->staging_pitch_mutex);
+   for (uint32_t probe = 0; probe < 8u; probe++) {
+      const struct npt_staging_pitch_entry *e =
+         &dev->staging_pitches[(base + probe) & (NPT_STAGING_PITCH_CAP - 1u)];
+      if (!e->row_pitch)
+         break;
+      if (e->dimension == dimension && e->format == format &&
+          e->texture_layout == texture_layout && e->mip_w == mip_w &&
+          e->mip_h == mip_h && e->mip_d == mip_d) {
+         *out_row_pitch = e->row_pitch;
+         *out_depth_pitch = e->depth_pitch;
+         hit = true;
+         break;
+      }
+   }
+   mtx_unlock(&dev->staging_pitch_mutex);
+   return hit;
+}
+
+void
+npt_device_record_staging_pitch(struct npt_device *dev,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t row_pitch, uint32_t depth_pitch)
+{
+   if (!dev || !dimension || !row_pitch || !mip_w || !mip_h || !mip_d)
+      return;
+   const uint32_t base =
+      staging_pitch_hash(dimension, format, texture_layout, mip_w, mip_h, mip_d);
+   mtx_lock(&dev->staging_pitch_mutex);
+   uint32_t target_idx = (base + (dev->staging_pitch_next++ & 7u)) & (NPT_STAGING_PITCH_CAP - 1u);
+   for (uint32_t probe = 0; probe < 8u; probe++) {
+      const uint32_t idx = (base + probe) & (NPT_STAGING_PITCH_CAP - 1u);
+      struct npt_staging_pitch_entry *e = &dev->staging_pitches[idx];
+      if (!e->row_pitch) {
+         target_idx = idx;
+         break;
+      }
+      if (e->dimension == dimension && e->format == format &&
+          e->texture_layout == texture_layout && e->mip_w == mip_w &&
+          e->mip_h == mip_h && e->mip_d == mip_d) {
+         e->row_pitch = row_pitch;
+         e->depth_pitch = depth_pitch;
+         mtx_unlock(&dev->staging_pitch_mutex);
+         return;
+      }
+   }
+   dev->staging_pitches[target_idx] = (struct npt_staging_pitch_entry){
+      .dimension = dimension,
+      .format = format,
+      .texture_layout = texture_layout,
+      .mip_w = mip_w,
+      .mip_h = mip_h,
+      .mip_d = mip_d,
+      .row_pitch = row_pitch,
+      .depth_pitch = depth_pitch,
+   };
+   mtx_unlock(&dev->staging_pitch_mutex);
 }
 
 bool
@@ -464,6 +550,7 @@ npt_device_destroy(struct npt_device *dev)
    mtx_unlock(&dev->tls_rings_mutex);
 
    npt_ring_destroy(dev->ring);
+   mtx_destroy(&dev->staging_pitch_mutex);
    mtx_destroy(&dev->pending_releases_mutex);
    mtx_destroy(&dev->instance_rings_mutex);
    mtx_destroy(&dev->tls_rings_mutex);
@@ -489,6 +576,17 @@ npt_device_destroy(struct npt_device *dev)
  * context when forwarded across (e.g. an IDXGIAdapter handed to
  * D3D11CreateDevice). */
 
+static mtx_t g_dll_dev_mtx;
+static _Atomic int g_dll_dev_mtx_inited;
+static uint32_t g_dll_dev_refs;
+static _Atomic(struct npt_device *) g_dll_dev;
+
+struct npt_device *
+npt_device_peek_wine(void)
+{
+   return atomic_load_explicit(&g_dll_dev, memory_order_acquire);
+}
+
 struct npt_device *
 npt_device_acquire(void)
 {
@@ -498,17 +596,28 @@ npt_device_acquire(void)
    struct npt_unix_singleton_acquire_params ap = { 0 };
    npt_wine_unix_call(npt_unix_singleton_acquire, &ap);
 
-   if (!ap.won_creation)
-      return (struct npt_device *)ap.device_out;
+   struct npt_device *dev;
+   if (!ap.won_creation) {
+      dev = (struct npt_device *)ap.device_out;
+   } else {
+      /* Elected to create.  Concurrent acquirers sleep until publish. */
+      dev = npt_device_create();
 
-   /* Elected to create.  Concurrent acquirers sleep until publish. */
-   struct npt_device *dev = npt_device_create();
+      struct npt_unix_singleton_publish_params pp = {
+         .device = dev,
+         .success = dev ? 1u : 0u,
+      };
+      npt_wine_unix_call(npt_unix_singleton_publish, &pp);
+   }
 
-   struct npt_unix_singleton_publish_params pp = {
-      .device = dev,
-      .success = dev ? 1u : 0u,
-   };
-   npt_wine_unix_call(npt_unix_singleton_publish, &pp);
+   if (dev) {
+      NPT_CALL_ONCE(g_dll_dev_mtx_inited,
+                    mtx_init(&g_dll_dev_mtx, mtx_plain));
+      mtx_lock(&g_dll_dev_mtx);
+      g_dll_dev_refs++;
+      atomic_store_explicit(&g_dll_dev, dev, memory_order_release);
+      mtx_unlock(&g_dll_dev_mtx);
+   }
 
    return dev;
 }
@@ -518,6 +627,14 @@ npt_device_release(void)
 {
    if (npt_unixlib_ensure_init() != 0)
       return;
+
+   if (atomic_load_explicit(&g_dll_dev_mtx_inited, memory_order_acquire) == 2) {
+      mtx_lock(&g_dll_dev_mtx);
+      if (g_dll_dev_refs > 0 && --g_dll_dev_refs == 0)
+         atomic_store_explicit(&g_dll_dev, (struct npt_device *)NULL,
+                               memory_order_release);
+      mtx_unlock(&g_dll_dev_mtx);
+   }
 
    struct npt_unix_singleton_release_params rp = { 0 };
    npt_wine_unix_call(npt_unix_singleton_release, &rp);

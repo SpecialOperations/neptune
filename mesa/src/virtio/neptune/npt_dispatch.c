@@ -200,6 +200,19 @@ npt_dispatch_resource_unmap(struct npt_ring *ring, uint64_t context_id,
 
 /* Obelisk: D3D11 rename-replay unmap that ships only [range_begin, range_end) of the slot (the host maps the
  * resource with access_flags and copies that byte range to the same offset). */
+void
+npt_dispatch_prepare_unmap_range(struct npt_cmd_unmap_resource *cmd,
+                                 uint64_t context_id, uint64_t resource_id,
+                                 uint32_t shmem_res_id, uint64_t byte_size,
+                                 uint32_t shmem_offset, uint32_t access_flags,
+                                 uint64_t range_begin, uint64_t range_end)
+{
+   fill_unmap_cmd(cmd, context_id, resource_id, 0, shmem_res_id,
+                  byte_size, shmem_offset, access_flags);
+   cmd->written_range_begin = range_begin;
+   cmd->written_range_end = range_end;
+}
+
 bool
 npt_dispatch_resource_unmap_range_seqno(struct npt_ring *ring, uint64_t context_id,
                                         uint64_t resource_id, uint32_t subresource,
@@ -490,6 +503,36 @@ npt_dispatch_resource_update(struct npt_ring *ring, uint64_t resource_host_id,
                                            payload_aligned);
 }
 
+bool
+npt_dispatch_resource_inline_write(struct npt_ring *ring,
+                                   uint64_t context_id,
+                                   uint64_t resource_id,
+                                   uint32_t subresource,
+                                   const void *data,
+                                   uint32_t byte_size,
+                                   uint32_t access_flags)
+{
+   if (!ring || !context_id || !resource_id || !data ||
+       !byte_size || byte_size > NPT_INLINE_WRITE_MAX_BYTES)
+      return false;
+
+   const uint32_t payload_aligned = (byte_size + 7u) & ~7u;
+   struct npt_cmd_inline_write_resource cmd;
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.header.cmd_type =
+      NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_RESOURCE,
+                             NPT_TRANSPORT_RESOURCE_INLINE_WRITE);
+   cmd.header.cmd_size = sizeof(cmd) + payload_aligned;
+   cmd.context_id = context_id;
+   cmd.resource_id = resource_id;
+   cmd.subresource = subresource;
+   cmd.byte_size = byte_size;
+   cmd.access_flags = access_flags;
+
+   return npt_ring_submit_raw_with_payload(ring, &cmd, sizeof(cmd),
+                                           data, byte_size, payload_aligned);
+}
+
 /* ==========================================================================
  * SHARED
  * ========================================================================== */
@@ -647,7 +690,8 @@ npt_dispatch_event_release(struct npt_renderer *renderer, uint64_t event_token)
  * See the header for why RELEASE must share the method ring with REGISTER. */
 bool
 npt_dispatch_event_gate_wait(struct npt_ring *ring, uint64_t fence_id,
-                             uint64_t value, uint32_t ring_idx)
+                             uint64_t value, uint32_t ring_idx,
+                             uint32_t flags)
 {
    struct npt_cmd_gate_wait cmd;
    memset(&cmd, 0, sizeof(cmd));
@@ -659,6 +703,7 @@ npt_dispatch_event_gate_wait(struct npt_ring *ring, uint64_t fence_id,
    cmd.fence_id = fence_id;
    cmd.value = value;
    cmd.ring_idx = ring_idx;
+   cmd.flags = flags;
 
    struct npt_ring_submit_command submit;
    memset(&submit, 0, sizeof(submit));

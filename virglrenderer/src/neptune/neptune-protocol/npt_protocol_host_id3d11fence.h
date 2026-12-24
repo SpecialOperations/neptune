@@ -328,6 +328,8 @@ npt_dispatch_ID3D11Fence_SetEventOnCompletion(struct npt_dispatch_context *ctx,
     if (npt_cs_decoder_get_fatal(ctx->decoder))
         return;
 
+    const npt_object_id _event_token = (npt_object_id)(uintptr_t)args.hEvent;
+
     args._self = npt_cs_handle_lookup(ctx, object_id,
                                        NPT_OBJECT_TYPE_ID3D11FENCE);
     if (!args._self) {
@@ -344,6 +346,10 @@ npt_dispatch_ID3D11Fence_SetEventOnCompletion(struct npt_dispatch_context *ctx,
         if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
             npt_log("dropping ID3D11Fence_SetEventOnCompletion on unregistered object "
                     "0x%016" PRIx64, (uint64_t)object_id);
+            /* Signal the armed event proxy so its sync-queue worker drains
+             * instead of head-of-line blocking the shared event ring until
+             * the device-lost timeout. */
+            npt_event_signal_by_token(ctx, _event_token);
             npt_cs_decoder_reset_temp_pool(ctx->decoder);
             return;
         }
@@ -361,6 +367,7 @@ npt_dispatch_ID3D11Fence_SetEventOnCompletion(struct npt_dispatch_context *ctx,
         if (!(cmd_flags & NPT_CMD_FLAG_REPLY)) {
             npt_log("dropping ID3D11Fence_SetEventOnCompletion: an argument handle is unknown "
                     "to this context");
+            npt_event_signal_by_token(ctx, _event_token);
             npt_cs_decoder_reset_temp_pool(ctx->decoder);
             return;
         }
@@ -377,6 +384,9 @@ npt_dispatch_ID3D11Fence_SetEventOnCompletion(struct npt_dispatch_context *ctx,
     } else {
         args.ret = _original(args._self, args.Value, args.hEvent);
     }
+
+    if (!NPT_SUCCEEDED(args.ret) && _event_token)
+        npt_event_signal_by_token(ctx, _event_token);
 
     /* Register any output COM handles in the context object table so
      * later commands that reference them can be validated.  The riid

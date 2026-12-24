@@ -86,6 +86,8 @@ npt_cs_decoder_sanity_check(const struct npt_cs_decoder *dec)
    assert(dec->cur <= dec->end);
 }
 
+#define NPT_CS_DECODER_TEMP_POOL_RETAIN_MAX (256u * 1024u)
+
 static void
 npt_cs_decoder_gc_temp_pool(struct npt_cs_decoder *dec)
 {
@@ -100,6 +102,19 @@ npt_cs_decoder_gc_temp_pool(struct npt_cs_decoder *dec)
 
       pool->buffers[0] = pool->buffers[pool->buffer_count - 1];
       pool->buffer_count = 1;
+   }
+
+   const size_t cap = (size_t)(pool->end - pool->buffers[0]);
+   if (cap > NPT_CS_DECODER_TEMP_POOL_RETAIN_MAX) {
+      free(pool->buffers[0]);
+      pool->buffers[0] = NULL;
+      pool->buffer_count = 0;
+      pool->reset_to = NULL;
+      pool->cur = NULL;
+      pool->end = NULL;
+      pool->total_size = 0;
+      npt_cs_decoder_sanity_check(dec);
+      return;
    }
 
    pool->reset_to = pool->buffers[0];

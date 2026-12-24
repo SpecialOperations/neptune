@@ -19,6 +19,32 @@
 #include "npt_overrides.h"
 #include "npt_resource.h"
 
+#define NPT_D3D11_MAX_CACHED_FORMATS      256u
+#define NPT_D3D11_MSAA_CACHE_SLOTS        128u
+#define NPT_D3D11_MAX_CACHED_FEATURE      22u
+#define NPT_D3D11_FEATURE_CACHE_MAX_BYTES 64u
+
+struct npt_d3d11_format_cache_entry {
+   bool valid;
+   HRESULT hr;
+   UINT support;
+};
+
+struct npt_d3d11_msaa_cache_entry {
+   bool valid;
+   DXGI_FORMAT format;
+   UINT sample_count;
+   HRESULT hr;
+   UINT quality_levels;
+};
+
+struct npt_d3d11_feature_cache_entry {
+   bool valid;
+   HRESULT hr;
+   UINT size;
+   uint8_t data[NPT_D3D11_FEATURE_CACHE_MAX_BYTES];
+};
+
 /* Per-device storage: caches the immediate-context wrapper so repeat
  * GetImmediateContextN calls don't burn an async create + COM_RELEASE.
  * Tier-aware: a call asking for an equal-or-narrower tier returns the
@@ -29,6 +55,16 @@ struct npt_d3d11_device_aux {
    void *cached_imm_ctx;
    /* 0..3; ignored when cached_imm_ctx == NULL. */
    int cached_imm_ctx_tier;
+   struct npt_device *dev;
+   uint64_t d3d11_dev_id;
+   _Atomic bool ia_id_exported;
+   _Atomic uint32_t cached_feature_level;
+   _Atomic uint64_t cached_creation_flags;
+   bool counter_info_valid;
+   D3D11_COUNTER_INFO counter_info;
+   struct npt_d3d11_format_cache_entry fmt_cache[NPT_D3D11_MAX_CACHED_FORMATS];
+   struct npt_d3d11_msaa_cache_entry msaa_cache[NPT_D3D11_MSAA_CACHE_SLOTS];
+   struct npt_d3d11_feature_cache_entry feature_cache[NPT_D3D11_MAX_CACHED_FEATURE];
 };
 
 static void npt_d3d11_device_aux_init(struct npt_com_base *com,
@@ -113,6 +149,16 @@ dev_CreateBuffer_override(void *self,
                                         (struct npt_com_base *)self);
       if (b && pDesc)
          npt_d3d11_buffer_set_desc(b, pDesc);
+      if (b && pInitialData && pInitialData->pSysMem && pDesc &&
+          pDesc->ByteWidth > 0) {
+         struct npt_d3d11_buffer_aux *aux = npt_d3d11_buffer_get_aux(b);
+         if (aux) {
+            aux->defer = 0;
+            aux->host_dirty_from_gpu = true;
+         }
+         npt_d3d11_buffer_build_static_ib(b, pInitialData->pSysMem,
+                                          pDesc->ByteWidth);
+      }
       if (ppBuffer) {
          *ppBuffer = (ID3D11Buffer *)b;
       } else if (b) {
@@ -215,19 +261,28 @@ finish_create_texture(void *self,
    const uint64_t raw_id  = (uint64_t)(uintptr_t)raw;
 
    if (pInitialData) {
-      const uint32_t mips = desc->mip_levels ? desc->mip_levels : 1u;
+      const uint32_t eff_h =
+         npt_d3d11_texture_effective_height(desc->dimension, desc->height);
+      const uint32_t eff_d =
+         npt_d3d11_texture_effective_depth(desc->dimension, desc->depth);
+      const uint32_t mips = npt_d3d11_texture_calc_mip_levels(
+         desc->dimension, desc->width, eff_h, eff_d,
+         desc->sample_count, desc->mip_levels);
       const uint32_t arr  = desc->array_size ? desc->array_size : 1u;
       npt_upload_texture_initial_data(dev, raw_id,
                                       pInitialData, mips * arr,
-                                      desc->width, desc->height, desc->depth,
+                                      desc->width, eff_h, eff_d,
                                       mips, desc->format);
    }
 
    struct npt_d3d11_texture *t = (struct npt_d3d11_texture *)
       npt_com_get_or_wrap_or_release(dev, iid, raw_id,
                                      (struct npt_com_base *)self);
-   if (t && npt_d3d11_texture_cast(t))
+   if (t && npt_d3d11_texture_cast(t)) {
       npt_d3d11_texture_set_desc(t, desc);
+      if (pInitialData)
+         npt_d3d11_texture_mark_host_dirty(t);
+   }
    if (out_resource) {
       *out_resource = t;
    } else if (t) {
@@ -272,6 +327,7 @@ dev_CreateTexture1D_override(void *self,
          .cpu_access_flags = pDesc->CPUAccessFlags,
          .misc_flags = pDesc->MiscFlags,
          .texture_layout = (D3D11_TEXTURE_LAYOUT)0,
+         .dimension = 1u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture1D, raw,
                             pInitialData, &d, (void **)ppTexture1D);
@@ -317,6 +373,7 @@ dev_CreateTexture2D_override(void *self,
          .cpu_access_flags = pDesc->CPUAccessFlags,
          .misc_flags = pDesc->MiscFlags,
          .texture_layout = (D3D11_TEXTURE_LAYOUT)0,
+         .dimension = 2u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture2D, raw,
                             pInitialData, &d, (void **)ppTexture2D);
@@ -362,6 +419,7 @@ dev_CreateTexture3D_override(void *self,
          .cpu_access_flags = pDesc->CPUAccessFlags,
          .misc_flags = pDesc->MiscFlags,
          .texture_layout = (D3D11_TEXTURE_LAYOUT)0,
+         .dimension = 3u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture3D, raw,
                             pInitialData, &d, (void **)ppTexture3D);
@@ -407,6 +465,7 @@ dev3_CreateTexture2D1_override(void *self,
          .cpu_access_flags = pDesc1->CPUAccessFlags,
          .misc_flags = pDesc1->MiscFlags,
          .texture_layout = pDesc1->TextureLayout,
+         .dimension = 2u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture2D1, raw,
                             pInitialData, &d, (void **)ppTexture2D);
@@ -451,6 +510,7 @@ dev3_CreateTexture3D1_override(void *self,
          .cpu_access_flags = pDesc1->CPUAccessFlags,
          .misc_flags = pDesc1->MiscFlags,
          .texture_layout = pDesc1->TextureLayout,
+         .dimension = 3u,
       };
       finish_create_texture(self, &NPT_IID_ID3D11Texture3D1, raw,
                             pInitialData, &d, (void **)ppTexture3D);
@@ -485,12 +545,29 @@ static void
 npt_d3d11_device_aux_destroy(void *aux_raw)
 {
    struct npt_d3d11_device_aux *aux = aux_raw;
+   struct npt_device *dev = aux->dev;
+   const uint64_t dev_id = aux->d3d11_dev_id;
+   const bool exported = atomic_load_explicit(&aux->ia_id_exported,
+                                              memory_order_acquire);
    void *cached = aux->cached_imm_ctx;
    aux->cached_imm_ctx = NULL;
    mtx_destroy(&aux->cache_mutex);
    if (cached)
       npt_com_default_release(cached);
+   if (exported && dev_id)
+      npt_defer_on_d3d11_device_destroyed(dev, dev_id);
    free(aux);
+}
+
+uint64_t
+npt_d3d11_device_get_id(void *d3d11_device)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(d3d11_device, npt_d3d11_device_aux_destroy);
+   if (!aux || !aux->d3d11_dev_id)
+      return 0;
+   atomic_store_explicit(&aux->ia_id_exported, true, memory_order_release);
+   return aux->d3d11_dev_id;
 }
 
 static void
@@ -502,7 +579,12 @@ npt_d3d11_device_aux_init(struct npt_com_base *com,
    mtx_init(&aux->cache_mutex, mtx_plain);
    aux->cached_imm_ctx = NULL;
    aux->cached_imm_ctx_tier = 0;
-   (void)dev; (void)host_id;
+   aux->dev = dev;
+   aux->d3d11_dev_id = com->base.parent ? 0 : host_id;
+   atomic_init(&aux->ia_id_exported, false);
+   atomic_init(&aux->cached_feature_level, 0);
+   atomic_init(&aux->cached_creation_flags, 0);
+   aux->counter_info_valid = false;
 }
 
 /* All four tier signatures are ABI-identical (just **out type). */
@@ -599,6 +681,200 @@ dev3_GetImmediateContext3_override(void *self,
    dev_get_immediate_context_cached(self, 3, (void **)ppImmediateContext);
 }
 
+static D3D_FEATURE_LEVEL NPT_STDMETHODCALLTYPE
+dev_GetFeatureLevel_override(void *self)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(self, npt_d3d11_device_aux_destroy);
+   if (!aux)
+      return npt_id3d11device_default_GetFeatureLevel(self);
+   uint32_t fl = atomic_load_explicit(&aux->cached_feature_level,
+                                      memory_order_acquire);
+   if (likely(fl != 0))
+      return (D3D_FEATURE_LEVEL)fl;
+   D3D_FEATURE_LEVEL res = npt_id3d11device_default_GetFeatureLevel(self);
+   if (res != 0)
+      atomic_store_explicit(&aux->cached_feature_level, (uint32_t)res,
+                            memory_order_release);
+   return res;
+}
+
+static UINT NPT_STDMETHODCALLTYPE
+dev_GetCreationFlags_override(void *self)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(self, npt_d3d11_device_aux_destroy);
+   if (!aux)
+      return npt_id3d11device_default_GetCreationFlags(self);
+   uint64_t v = atomic_load_explicit(&aux->cached_creation_flags,
+                                     memory_order_acquire);
+   if (likely(v != 0))
+      return (UINT)v;
+   UINT flags = npt_id3d11device_default_GetCreationFlags(self);
+   const struct npt_device *dev = npt_com_self_device(self);
+   if (!dev || !dev->renderer || !npt_renderer_is_lost(dev->renderer))
+      atomic_store_explicit(&aux->cached_creation_flags,
+                            (1ull << 32) | (uint64_t)flags,
+                            memory_order_release);
+   return flags;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+dev_CheckFormatSupport_override(void *self, DXGI_FORMAT Format,
+                                UINT *pFormatSupport)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(self, npt_d3d11_device_aux_destroy);
+   if (!aux || !pFormatSupport ||
+       (uint32_t)Format >= NPT_D3D11_MAX_CACHED_FORMATS)
+      return npt_id3d11device_default_CheckFormatSupport(self, Format,
+                                                         pFormatSupport);
+
+   mtx_lock(&aux->cache_mutex);
+   struct npt_d3d11_format_cache_entry *e = &aux->fmt_cache[(uint32_t)Format];
+   if (e->valid) {
+      *pFormatSupport = e->support;
+      const HRESULT hr = e->hr;
+      mtx_unlock(&aux->cache_mutex);
+      return hr;
+   }
+   mtx_unlock(&aux->cache_mutex);
+
+   UINT support = 0;
+   const HRESULT hr =
+      npt_id3d11device_default_CheckFormatSupport(self, Format, &support);
+   const struct npt_device *dev = npt_com_self_device(self);
+   if ((!dev || !dev->renderer || !npt_renderer_is_lost(dev->renderer)) &&
+       (NPT_SUCCEEDED(hr) || hr == NPT_E_FAIL || hr == NPT_E_INVALIDARG)) {
+      mtx_lock(&aux->cache_mutex);
+      e->support = support;
+      e->hr = hr;
+      e->valid = true;
+      mtx_unlock(&aux->cache_mutex);
+   }
+   *pFormatSupport = support;
+   return hr;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+dev_CheckMultisampleQualityLevels_override(void *self, DXGI_FORMAT Format,
+                                           UINT SampleCount,
+                                           UINT *pNumQualityLevels)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(self, npt_d3d11_device_aux_destroy);
+   if (!aux || !pNumQualityLevels)
+      return npt_id3d11device_default_CheckMultisampleQualityLevels(
+         self, Format, SampleCount, pNumQualityLevels);
+
+   const uint32_t idx =
+      ((uint32_t)Format ^ (SampleCount * 31u)) & (NPT_D3D11_MSAA_CACHE_SLOTS - 1u);
+   mtx_lock(&aux->cache_mutex);
+   struct npt_d3d11_msaa_cache_entry *e = &aux->msaa_cache[idx];
+   if (e->valid && e->format == Format && e->sample_count == SampleCount) {
+      *pNumQualityLevels = e->quality_levels;
+      const HRESULT hr = e->hr;
+      mtx_unlock(&aux->cache_mutex);
+      return hr;
+   }
+   mtx_unlock(&aux->cache_mutex);
+
+   UINT levels = 0;
+   const HRESULT hr = npt_id3d11device_default_CheckMultisampleQualityLevels(
+      self, Format, SampleCount, &levels);
+   const struct npt_device *dev = npt_com_self_device(self);
+   if ((!dev || !dev->renderer || !npt_renderer_is_lost(dev->renderer)) &&
+       (NPT_SUCCEEDED(hr) || hr == NPT_E_FAIL || hr == NPT_E_INVALIDARG)) {
+      mtx_lock(&aux->cache_mutex);
+      e->format = Format;
+      e->sample_count = SampleCount;
+      e->quality_levels = levels;
+      e->hr = hr;
+      e->valid = true;
+      mtx_unlock(&aux->cache_mutex);
+   }
+   *pNumQualityLevels = levels;
+   return hr;
+}
+
+static void NPT_STDMETHODCALLTYPE
+dev_CheckCounterInfo_override(void *self, D3D11_COUNTER_INFO *pCounterInfo)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(self, npt_d3d11_device_aux_destroy);
+   if (!aux || !pCounterInfo) {
+      npt_id3d11device_default_CheckCounterInfo(self, pCounterInfo);
+      return;
+   }
+
+   mtx_lock(&aux->cache_mutex);
+   if (aux->counter_info_valid) {
+      *pCounterInfo = aux->counter_info;
+      mtx_unlock(&aux->cache_mutex);
+      return;
+   }
+   mtx_unlock(&aux->cache_mutex);
+
+   D3D11_COUNTER_INFO info;
+   memset(&info, 0, sizeof(info));
+   npt_id3d11device_default_CheckCounterInfo(self, &info);
+   const struct npt_device *dev = npt_com_self_device(self);
+   if (!dev || !dev->renderer || !npt_renderer_is_lost(dev->renderer)) {
+      mtx_lock(&aux->cache_mutex);
+      aux->counter_info = info;
+      aux->counter_info_valid = true;
+      mtx_unlock(&aux->cache_mutex);
+   }
+   *pCounterInfo = info;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+dev_CheckFeatureSupport_override(void *self, D3D11_FEATURE Feature,
+                                 void *pFeatureSupportData,
+                                 UINT FeatureSupportDataSize)
+{
+   struct npt_d3d11_device_aux *aux =
+      npt_com_family_aux(self, npt_d3d11_device_aux_destroy);
+   if (!aux || !pFeatureSupportData || FeatureSupportDataSize == 0 ||
+       FeatureSupportDataSize > NPT_D3D11_FEATURE_CACHE_MAX_BYTES ||
+       (uint32_t)Feature >= NPT_D3D11_MAX_CACHED_FEATURE ||
+       Feature == D3D11_FEATURE_FORMAT_SUPPORT ||
+       Feature == D3D11_FEATURE_FORMAT_SUPPORT2)
+      return npt_id3d11device_default_CheckFeatureSupport(
+         self, Feature, pFeatureSupportData, FeatureSupportDataSize);
+
+   mtx_lock(&aux->cache_mutex);
+   struct npt_d3d11_feature_cache_entry *e =
+      &aux->feature_cache[(uint32_t)Feature];
+   if (e->valid && e->size == FeatureSupportDataSize) {
+      const HRESULT hr = e->hr;
+      if (NPT_SUCCEEDED(hr))
+         memcpy(pFeatureSupportData, e->data, FeatureSupportDataSize);
+      mtx_unlock(&aux->cache_mutex);
+      return hr;
+   }
+   mtx_unlock(&aux->cache_mutex);
+
+   const HRESULT hr = npt_id3d11device_default_CheckFeatureSupport(
+      self, Feature, pFeatureSupportData, FeatureSupportDataSize);
+   const struct npt_device *dev = npt_com_self_device(self);
+   if ((!dev || !dev->renderer || !npt_renderer_is_lost(dev->renderer)) &&
+       (NPT_SUCCEEDED(hr) || hr == NPT_E_INVALIDARG || hr == NPT_E_NOTIMPL)) {
+      mtx_lock(&aux->cache_mutex);
+      if (!(e->valid && NPT_SUCCEEDED(e->hr) && !NPT_SUCCEEDED(hr))) {
+         e->hr = hr;
+         e->size = FeatureSupportDataSize;
+         if (NPT_SUCCEEDED(hr))
+            memcpy(e->data, pFeatureSupportData, FeatureSupportDataSize);
+         else
+            memset(e->data, 0, sizeof(e->data));
+         e->valid = true;
+      }
+      mtx_unlock(&aux->cache_mutex);
+   }
+   return hr;
+}
+
 /* DXGI_ERROR_DRIVER_INTERNAL_ERROR once the render server no longer serves
  * the context (npt_renderer_is_lost); otherwise the host's answer. */
 static HRESULT NPT_STDMETHODCALLTYPE
@@ -623,6 +899,18 @@ npt_overrides_d3d11_device_init(void)
                                        dev_CreateTexture3D_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (GetImmediateContext,
                                        dev_GetImmediateContext_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (GetFeatureLevel,
+                                       dev_GetFeatureLevel_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (GetCreationFlags,
+                                       dev_GetCreationFlags_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CheckFormatSupport,
+                                       dev_CheckFormatSupport_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CheckMultisampleQualityLevels,
+                                       dev_CheckMultisampleQualityLevels_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CheckCounterInfo,
+                                       dev_CheckCounterInfo_override);
+   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CheckFeatureSupport,
+                                       dev_CheckFeatureSupport_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (GetDeviceRemovedReason,
                                        dev_GetDeviceRemovedReason_override);
    NPT_REGISTER_OVERRIDE_D3D11_DEVICE1(GetImmediateContext1,

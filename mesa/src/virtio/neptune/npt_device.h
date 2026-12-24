@@ -67,6 +67,7 @@ struct npt_device {
    struct npt_shmem_pool feedback_pool;
 
    _Atomic uint64_t next_ring_id;
+   _Atomic uint64_t next_obj_id;
 
    /* Per-thread TLS ring list.  Walked by device_destroy and by the
     * cross-ring drain barrier. */
@@ -113,21 +114,49 @@ struct npt_device {
    /* Set at the start of npt_device_destroy.  See sc_wsi_stop for the
     * one path that consumes it (skip an INFINITE thread join that can
     * stall on a server-side-closed X11 connection). */
+#define NPT_STAGING_PITCH_CAP 1024u
+
+   mtx_t staging_pitch_mutex;
+   struct npt_staging_pitch_entry {
+      uint32_t dimension;
+      uint32_t format;
+      uint32_t texture_layout;
+      uint32_t mip_w;
+      uint32_t mip_h;
+      uint32_t mip_d;
+      uint32_t row_pitch;
+      uint32_t depth_pitch;
+   } staging_pitches[NPT_STAGING_PITCH_CAP];
+   uint32_t staging_pitch_next;
+
    _Atomic bool shutting_down;
 };
+
+bool
+npt_device_lookup_staging_pitch(struct npt_device *dev,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t *out_row_pitch, uint32_t *out_depth_pitch);
+
+void
+npt_device_record_staging_pitch(struct npt_device *dev,
+                                uint32_t dimension, uint32_t format,
+                                uint32_t texture_layout,
+                                uint32_t mip_w, uint32_t mip_h, uint32_t mip_d,
+                                uint32_t row_pitch, uint32_t depth_pitch);
 
 /*
  * Primary-ring size:
  *   Multi-ring: primary carries only COM_RELEASE_BATCH and stragglers;
  *   the DC/SC and TLS rings soak up high-volume traffic, so 256 KiB is
  *   plenty.
- *   Single-ring: primary IS the whole bus, so 2 MiB to absorb Create
- *   and Release bursts.  Keeps the direct/indirect threshold
- *   (buffer_size >> 4) at 128 KiB, large enough that most
- *   RESOURCE_UPDATE payloads stay on the fast inline path.
+ *   Single-ring: primary IS the whole bus, so 4 MiB to absorb Create,
+ *   Release, and inline dynamic CB write bursts.  Keeps direct_size
+ *   (buffer_size >> 4) at 256 KiB.
  */
 #define NPT_RING_BUFFER_SIZE_MULTI   (256u * 1024u)
-#define NPT_RING_BUFFER_SIZE_SINGLE  (2u * 1024u * 1024u)
+#define NPT_RING_BUFFER_SIZE_SINGLE  (4u * 1024u * 1024u)
 /* Power-of-two initial; pool doubles on growth and never recycles
  * slot offsets, so old shmems just stick around. */
 #define NPT_FEEDBACK_POOL_INITIAL_SIZE (16u * 1024u)
@@ -140,10 +169,10 @@ struct npt_device {
  * and latency dominates. */
 #define NPT_DC_SC_RING_BUFFER_SIZE   (16u * 1024u)
 #define NPT_DATA_SHMEM_MIN_ALLOC   (64 * 1024)
-/* Map-pool starts large enough to hold a fair working set of dynamic
- * CB / vertex-buffer Maps without immediately growing.  Doubles on
- * demand up to whatever the renderer caps us at. */
-#define NPT_MAP_POOL_INITIAL_SIZE  (16u * 1024u * 1024u)
+/* Map-pool slab size: reusable pool with coalescing free-lists and empty-slab
+ * reclamation; allocations > half a slab get their own dedicated shmem so huge
+ * staging buffers never pin small allocations or vice versa. */
+#define NPT_MAP_POOL_INITIAL_SIZE  (4u * 1024u * 1024u)
 
 struct npt_device *
 npt_device_create(void);
@@ -224,6 +253,11 @@ npt_device_acquire(void);
 
 void
 npt_device_release(void);
+
+#if defined(__WINE__)
+struct npt_device *
+npt_device_peek_wine(void);
+#endif
 
 bool
 npt_device_is_shutting_down(const struct npt_device *dev);
