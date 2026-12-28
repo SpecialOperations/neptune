@@ -539,33 +539,35 @@ npt_defer_scan_indices(const void *p, uint32_t count, uint32_t isz,
       return false;
 
    uint32_t mn = UINT32_MAX, mx = 0;
-   bool found = false;
+   /* A restart index cannot lower the minimum. Use zero for it in
+    * the maximum so both reductions can vectorize independently. */
    if (isz == 2u) {
       const uint16_t *ix = (const uint16_t *)p;
+      uint16_t lo = UINT16_MAX, hi = 0;
       for (uint32_t k = 0; k < count; k++) {
          const uint16_t v = ix[k];
-         if (v == 0xFFFFu)
-            continue;
-         found = true;
-         if (v < mn) mn = v;
-         if (v > mx) mx = v;
+         const uint16_t valid = v == UINT16_MAX ? 0 : v;
+         if (v < lo) lo = v;
+         if (valid > hi) hi = valid;
       }
+      if (lo == UINT16_MAX)
+         return false;
+      mn = lo;
+      mx = hi;
    } else if (isz == 4u) {
       const uint32_t *ix = (const uint32_t *)p;
       for (uint32_t k = 0; k < count; k++) {
          const uint32_t v = ix[k];
-         if (v == 0xFFFFFFFFu)
-            continue;
-         found = true;
+         const uint32_t valid = v == UINT32_MAX ? 0 : v;
          if (v < mn) mn = v;
-         if (v > mx) mx = v;
+         if (valid > mx) mx = valid;
       }
+      if (mn == UINT32_MAX)
+         return false;
    } else {
       return false;
    }
 
-   if (!found)
-      return false;
    *vmin = mn;
    *vmax = mx;
    return true;

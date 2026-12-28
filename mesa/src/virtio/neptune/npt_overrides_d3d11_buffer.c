@@ -54,7 +54,10 @@ buf_SetPrivateData_override(void *self, const GUID *guid, UINT DataSize, const v
          *req->out_ok = 0;
       struct npt_d3d11_buffer *b = npt_d3d11_buffer_cast(self);
       struct npt_d3d11_buffer_aux *aux = b ? npt_d3d11_buffer_get_aux(b) : NULL;
-      if (!aux || !req->ctx || !aux->has_desc ||
+      if (!aux || !req->ctx || !req->out_ok || !aux->has_desc ||
+          npt_com_self_device(req->ctx) != npt_com_self_device(self) ||
+          aux->desc.BindFlags != D3D11_BIND_CONSTANT_BUFFER ||
+          aux->byte_width > UINT32_MAX - 16383u ||
           aux->desc.Usage != D3D11_USAGE_DYNAMIC ||
           !(aux->desc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) ||
           !aux->byte_width)
@@ -81,10 +84,13 @@ buf_SetPrivateData_override(void *self, const GUID *guid, UINT DataSize, const v
       uint32_t rp = 0, dp = 0;
       HRESULT hr = npt_dispatch_resource_map(
          ring, ctx_id, buf_id, 0,
-         NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_PERSISTENT, 0,
+         NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_DIRECT_SHM, 0,
          shm->res_id, aux->byte_width, 0, 0, 0, &rp, &dp);
-      if (NPT_SUCCEEDED(hr)) {
-         npt_dispatch_resource_unmap(ring, ctx_id, buf_id, 0, shm->res_id, 0, 0, 0);
+      /* Balance a legacy host's ordinary discard map too. Never use
+       * the SHM as GPU storage unless the host confirmed the import. */
+      if (NPT_SUCCEEDED(hr) &&
+          npt_dispatch_resource_unmap(ring, ctx_id, buf_id, 0, shm->res_id, 0, 0, 0) &&
+          hr == NPT_S_DIRECT_SHM) {
          aux->direct_shm = shm;
          aux->direct_shm_ptr = shm->mmap_ptr;
          aux->defer = 0;
