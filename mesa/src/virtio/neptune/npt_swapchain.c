@@ -67,8 +67,18 @@
 #define NPT_DXGI_USAGE_RENDER_TARGET_OUTPUT 0x00000020u
 #define NPT_DXGI_USAGE_UNORDERED_ACCESS  0x00000040u
 
+typedef HRESULT (NPT_STDMETHODCALLTYPE *wrap_dev_fn_t)(void *, const IID *, void **);
+typedef HRESULT (NPT_STDMETHODCALLTYPE *wrap_fn_t)(void *, void *, const IID *, void **);
+
 struct npt_guest_swapchain {
    struct npt_guest_swapchain_common base;
+
+   /* Lazily initialized only on D3D10 queries. Hold the module for
+    * exactly the lifetime of the cached function pointers. */
+   INIT_ONCE wrappers_once;
+   HMODULE d3d10core;
+   wrap_dev_fn_t wrap_device;
+   wrap_fn_t wrap_resource;
 
    /* Held wire wrappers (one public ref each) + their host ids for
     * liveness-guarded release at teardown (see npt_gsc_release_held). */
@@ -195,6 +205,20 @@ gsc_GetParent(void *self, const IID *riid, void **ppParent)
    return hr;
 }
 
+static BOOL CALLBACK
+gsc_resolve_wrappers(PINIT_ONCE once, PVOID param, PVOID *unused)
+{
+   struct npt_guest_swapchain *s = param;
+   HMODULE mod;
+   /* Returning FALSE allows retry after a late module load. */
+   if (!GetModuleHandleExW(0, L"d3d10core.dll", &mod))
+      return FALSE;
+   s->d3d10core = mod;
+   s->wrap_device = (wrap_dev_fn_t)(void *)GetProcAddress(mod, "ObeliskD3D10WrapDevice");
+   s->wrap_resource = (wrap_fn_t)(void *)GetProcAddress(mod, "ObeliskD3D10WrapResource");
+   return TRUE;
+}
+
 static const GUID NPT_IID_ID3D10Device = {
    0x9b7e4c0f, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
 };
@@ -210,13 +234,8 @@ gsc_GetDevice(void *self, const IID *riid, void **ppDevice)
    if (hr == NPT_E_NOINTERFACE && riid &&
        (memcmp(riid, &NPT_IID_ID3D10Device, sizeof(*riid)) == 0 ||
         memcmp(riid, &NPT_IID_ID3D10Device1, sizeof(*riid)) == 0)) {
-      typedef HRESULT (NPT_STDMETHODCALLTYPE *wrap_dev_fn_t)(void *, const IID *, void **);
-      HMODULE mod = GetModuleHandleA("d3d10core.dll");
-      if (mod) {
-         wrap_dev_fn_t wrap = (wrap_dev_fn_t)(void *)GetProcAddress(mod, "ObeliskD3D10WrapDevice");
-         if (wrap)
-            return wrap(s->device, riid, ppDevice);
-      }
+      if (InitOnceExecuteOnce(&s->wrappers_once, gsc_resolve_wrappers, s, NULL) && s->wrap_device)
+         return s->wrap_device(s->device, riid, ppDevice);
    }
    return hr;
 }
@@ -393,13 +412,8 @@ gsc_GetBuffer(void *self, UINT Buffer, const IID *riid, void **ppSurface)
    if (hr == NPT_E_NOINTERFACE && riid &&
        (memcmp(riid, &NPT_IID_ID3D10Texture2D, sizeof(*riid)) == 0 ||
         memcmp(riid, &NPT_IID_ID3D10Resource, sizeof(*riid)) == 0)) {
-      typedef HRESULT (NPT_STDMETHODCALLTYPE *wrap_fn_t)(void *, void *, const IID *, void **);
-      HMODULE mod = GetModuleHandleA("d3d10core.dll");
-      if (mod) {
-         wrap_fn_t wrap = (wrap_fn_t)(void *)GetProcAddress(mod, "ObeliskD3D10WrapResource");
-         if (wrap)
-            return wrap(s->device, s->backbuffer, riid, ppSurface);
-      }
+      if (InitOnceExecuteOnce(&s->wrappers_once, gsc_resolve_wrappers, s, NULL) && s->wrap_resource)
+         return s->wrap_resource(s->device, s->backbuffer, riid, ppSurface);
    }
    return hr;
 }
@@ -911,6 +925,8 @@ gsc_aux_destroy(void *aux)
    npt_gsc_release_held(dev, &s->device, &s->device_id);
    npt_gsc_release_held(dev, &s->factory, &s->factory_id);
 
+   if (s->d3d10core)
+      FreeLibrary(s->d3d10core);
    npt_gsc_fini(c);
    free(s);
 }
@@ -1025,6 +1041,7 @@ npt_guest_swapchain_create(void *device_unknown,
    com->aux_destroy = gsc_aux_destroy;
    com->lpVtbl = (const void **)&gsc_vtbl;
 
+   InitOnceInitialize(&s->wrappers_once);
    npt_gsc_init(&s->base, com, desc1, fs_desc, hwnd, "guest swapchain");
    /* DXGI needs at least one buffer. */
    if (!s->base.desc.BufferCount)
