@@ -321,6 +321,12 @@ npt_d3d11_buffer_aux_destroy(void *aux_raw)
    if (npt_d3d11_buffer_destroy_hook)
       npt_d3d11_buffer_destroy_hook(aux->com);
    npt_d3d_map_ring_fini(&aux->map_ring);
+   if (aux->direct_shm && aux->com && aux->com->base.device &&
+       aux->com->base.device->renderer) {
+      npt_renderer_shmem_unref(aux->com->base.device->renderer, aux->direct_shm);
+      aux->direct_shm = NULL;
+      aux->direct_shm_ptr = NULL;
+   }
    free(aux->inline_buf);
    free(aux->ib_blocks16);
    free(aux->ib_blocks32);

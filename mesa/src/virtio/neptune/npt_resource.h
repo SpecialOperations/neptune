@@ -339,6 +339,9 @@ struct npt_d3d11_buffer_aux {
    bool in_inline_pend_list;
    bool inline_mapped;
    bool inline_last_write;
+   /* Dedicated zero-copy SHM backing (DXMT direct buffer import). */
+   struct npt_renderer_shmem *direct_shm;
+   void *direct_shm_ptr;
    /* Coarse static IB min/max bounds cache (1024-index blocks). */
    struct npt_static_ib_block {
       uint32_t min_idx;
