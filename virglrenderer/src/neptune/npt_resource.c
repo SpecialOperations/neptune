@@ -372,10 +372,11 @@ npt_resource_map(struct npt_context *ctx,
        * restrict it strictly to ID3D11Buffer objects backed by dedicated
        * persistent SHM (never transient reusable map_pool slots or READ maps). */
       struct npt_d3d_library *lib = npt_renderer_get_library();
+      const bool direct = (access_flags & NPT_MAP_ACCESS_DIRECT_SHM) != 0;
       if (lib && lib->backend == NPT_BACKEND_DXMT && lib->pfn_buffer_import_shm &&
           npt_context_type_is(res_type, NPT_OBJECT_TYPE_ID3D11BUFFER) &&
           !mip_height && !mip_depth &&
-          (access_flags & NPT_MAP_ACCESS_PERSISTENT) != 0 &&
+          (direct || (access_flags & NPT_MAP_ACCESS_PERSISTENT)) &&
           !(access_flags & NPT_MAP_ACCESS_READ) &&
           api_map_flags == 0 &&
           shmem_res->fd_type == VIRGL_RESOURCE_FD_SHM && shmem_res->u.fd >= 0 &&
@@ -430,13 +431,15 @@ npt_resource_map(struct npt_context *ctx,
                   *out_row_pitch = (uint32_t)direct_sz;
                   *out_depth_pitch = (uint32_t)direct_sz;
                   *out_mapped_size = (uint32_t)direct_sz;
-                  return dhr;
+                  return direct ? NPT_S_DIRECT_SHM : dhr;
                }
             }
             npt_context_unpin_resource(ctx, pinned_shm);
          }
       }
 
+      if (direct)
+         return NPT_E_FAIL;
       D3D11_MAP d3d11_map_type = npt_access_flags_to_d3d11_map(access_flags);
 
       /* May block on GPU sync; the guest's spin on the ring head

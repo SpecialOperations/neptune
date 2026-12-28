@@ -258,6 +258,10 @@ struct npt_cmd_resource_update {
 #define NPT_MAP_ACCESS_NO_GPU_SYNC   0x20u /* D3D12 */
 #define NPT_MAP_ACCESS_SKIP_READBACK (1u << 16)
 #define NPT_MAP_ACCESS_TEXTURE_PITCH (1u << 17)
+/* A legacy host can succeed with an ordinary map. Only the explicit
+ * success code below guarantees a persistent shared buffer alias. */
+#define NPT_MAP_ACCESS_DIRECT_SHM    (1u << 18)
+#define NPT_S_DIRECT_SHM             0x00040201u
 
 /* Synchronous: the host Map can block on GPU sync; the guest
  * spin-waits on the ring head for the reply.
