@@ -234,6 +234,26 @@ test_exact_epoch_invalidation_and_restarts(void)
 
    uint32_t idx32_only_restart[] = { 0xFFFFFFFFu };
    assert(!npt_defer_scan_indices(idx32_only_restart, 1, 4, &vmin, &vmax));
+
+   /* Exercise full vectors and scalar tails. Zero is a valid index even
+    * when every other element is a restart marker. */
+   uint16_t words[65];
+   uint32_t dwords[65];
+   memset(words, 0xff, sizeof(words));
+   memset(dwords, 0xff, sizeof(dwords));
+   assert(!npt_defer_scan_indices(words, 65, 2, &vmin, &vmax));
+   assert(!npt_defer_scan_indices(dwords, 65, 4, &vmin, &vmax));
+   words[64] = dwords[64] = 0;
+   assert(npt_defer_scan_indices(words, 65, 2, &vmin, &vmax));
+   assert(vmin == 0 && vmax == 0);
+   assert(npt_defer_scan_indices(dwords, 65, 4, &vmin, &vmax));
+   assert(vmin == 0 && vmax == 0);
+   words[19] = UINT16_MAX - 1;
+   dwords[19] = UINT32_MAX - 1;
+   assert(npt_defer_scan_indices(words, 65, 2, &vmin, &vmax));
+   assert(vmin == 0 && vmax == UINT16_MAX - 1);
+   assert(npt_defer_scan_indices(dwords, 65, 4, &vmin, &vmax));
+   assert(vmin == 0 && vmax == UINT32_MAX - 1);
 }
 
 static void
