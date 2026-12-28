@@ -18,7 +18,7 @@
 #include "npt_resource.h"
 #include "npt_ring.h"
 #include "npt_transport_defs.h"
-#if defined(__x86_64__) && defined(__GNUC__)
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
 #include <cpuid.h>
 #endif
 
@@ -680,7 +680,7 @@ npt_defer_init_impl(void)
    npt_defer_on = !(n > 0 && n < sizeof(buf) && buf[0] == '0');
    n = GetEnvironmentVariableA("NPT_DEFER_BATCH", buf, sizeof(buf));
    npt_defer_batch_enabled = npt_defer_on && !(n > 0 && n < sizeof(buf) && buf[0] == '0');
-#if defined(__x86_64__) && defined(__GNUC__)
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
    unsigned a, b, c, d;
    npt_defer_sse41 = npt_defer_on && __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSE4_1);
 #endif
@@ -1274,7 +1274,7 @@ npt_defer_bounds(const uint8_t *p, UINT count, uint32_t isz, uint32_t *vmin, uin
    return npt_defer_scan_indices(p, count, isz, vmin, vmax);
 }
 
-#if defined(__x86_64__) && defined(__GNUC__)
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
 /* Packed unsigned min/max translate directly on Apple Silicon. Keep the
  * rest of the DLL at its baseline ISA, including the short scalar tails. */
 static __attribute__((target("sse4.1"), noinline)) bool
@@ -1357,7 +1357,7 @@ npt_defer_index_range(struct npt_defer_batch *batch,
       return false;
    uint32_t mn = 0, mx = 0;
    bool ok;
-#if defined(__x86_64__) && defined(__GNUC__)
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
    if (npt_defer_sse41)
       ok = npt_defer_bounds_sse41(p + lo, count, isz, &mn, &mx);
    else

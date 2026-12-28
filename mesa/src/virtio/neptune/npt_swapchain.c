@@ -195,10 +195,30 @@ gsc_GetParent(void *self, const IID *riid, void **ppParent)
    return hr;
 }
 
+static const GUID NPT_IID_ID3D10Device = {
+   0x9b7e4c0f, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+};
+static const GUID NPT_IID_ID3D10Device1 = {
+   0x9b7e4c8f, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+};
+
 static HRESULT NPT_STDMETHODCALLTYPE
 gsc_GetDevice(void *self, const IID *riid, void **ppDevice)
 {
-   return npt_gsc_qi_held(gsc(self)->device, riid, ppDevice);
+   struct npt_guest_swapchain *s = gsc(self);
+   HRESULT hr = npt_gsc_qi_held(s->device, riid, ppDevice);
+   if (hr == NPT_E_NOINTERFACE && riid &&
+       (memcmp(riid, &NPT_IID_ID3D10Device, sizeof(*riid)) == 0 ||
+        memcmp(riid, &NPT_IID_ID3D10Device1, sizeof(*riid)) == 0)) {
+      typedef HRESULT (NPT_STDMETHODCALLTYPE *wrap_dev_fn_t)(void *, const IID *, void **);
+      HMODULE mod = GetModuleHandleA("d3d10core.dll");
+      if (mod) {
+         wrap_dev_fn_t wrap = (wrap_dev_fn_t)(void *)GetProcAddress(mod, "ObeliskD3D10WrapDevice");
+         if (wrap)
+            return wrap(s->device, riid, ppDevice);
+      }
+   }
+   return hr;
 }
 
 /* ------------------------------------------------------------------ */
@@ -349,6 +369,13 @@ gsc_Present1(void *self, UINT SyncInterval, UINT PresentFlags,
 /* buffers / desc                                                      */
 /* ------------------------------------------------------------------ */
 
+static const GUID NPT_IID_ID3D10Resource = {
+   0x9b7e4c01, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+};
+static const GUID NPT_IID_ID3D10Texture2D = {
+   0x9b7e4c04, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+};
+
 static HRESULT NPT_STDMETHODCALLTYPE
 gsc_GetBuffer(void *self, UINT Buffer, const IID *riid, void **ppSurface)
 {
@@ -362,7 +389,19 @@ gsc_GetBuffer(void *self, UINT Buffer, const IID *riid, void **ppSurface)
     * backbuffer.  Exact for DISCARD/FLIP_DISCARD (only index 0 is
     * legal); FLIP_SEQUENTIAL readback of previous frames is not
     * supported yet. */
-   return npt_gsc_qi_held(s->backbuffer, riid, ppSurface);
+   HRESULT hr = npt_gsc_qi_held(s->backbuffer, riid, ppSurface);
+   if (hr == NPT_E_NOINTERFACE && riid &&
+       (memcmp(riid, &NPT_IID_ID3D10Texture2D, sizeof(*riid)) == 0 ||
+        memcmp(riid, &NPT_IID_ID3D10Resource, sizeof(*riid)) == 0)) {
+      typedef HRESULT (NPT_STDMETHODCALLTYPE *wrap_fn_t)(void *, void *, const IID *, void **);
+      HMODULE mod = GetModuleHandleA("d3d10core.dll");
+      if (mod) {
+         wrap_fn_t wrap = (wrap_fn_t)(void *)GetProcAddress(mod, "ObeliskD3D10WrapResource");
+         if (wrap)
+            return wrap(s->device, s->backbuffer, riid, ppSurface);
+      }
+   }
+   return hr;
 }
 
 static HRESULT
@@ -935,12 +974,9 @@ npt_guest_swapchain_create(void *device_unknown,
       return NPT_DXGI_ERROR_INVALID_CALL;
    }
 
-   struct npt_device *dev = npt_com_self_device(device_unknown);
-   if (!dev)
-      return NPT_E_FAIL;
-
-   /* The caller's pDevice may be any interface of the D3D11 device;
-    * resolve the ID3D11Device wrapper we render through. */
+   /* The caller's pDevice may be any interface (including an external COM
+    * wrapper such as ID3D10Device from d3d10core.dll); resolve the Neptune
+    * ID3D11Device wrapper FIRST before reading its Neptune device pointer. */
    void *device = NULL;
    {
       const struct npt_idxgiswapchain_client_vtbl *v =
@@ -949,6 +985,12 @@ npt_guest_swapchain_create(void *device_unknown,
                                      &device);
       if (NPT_FAILED(hr) || !device)
          return NPT_DXGI_ERROR_INVALID_CALL;
+   }
+
+   struct npt_device *dev = npt_com_self_device(device);
+   if (!dev) {
+      npt_com_default_release(device);
+      return NPT_E_FAIL;
    }
 
    const uint64_t guest_id = npt_com_make_guest_id(
