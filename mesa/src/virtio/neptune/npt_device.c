@@ -578,8 +578,29 @@ npt_device_destroy(struct npt_device *dev)
 
 static mtx_t g_dll_dev_mtx;
 static _Atomic int g_dll_dev_mtx_inited;
+static _Atomic int g_dll_pinned;
 static uint32_t g_dll_dev_refs;
 static _Atomic(struct npt_device *) g_dll_dev;
+
+static void
+npt_pin_current_module_once(void)
+{
+   /* Pin this Neptune PE DLL in the process address space once it participates
+    * in the shared npt_device singleton.  dxgi.dll, d3d11.dll, and d3d12.dll
+    * each statically link their own copy of the vtest transport callbacks and
+    * COM vtables, yet share one process-wide npt_device through nptunix.so.
+    * If a caller probes e.g. d3d12.dll and then calls FreeLibrary() while
+    * another Neptune DLL still holds the singleton, unloading the creating
+    * DLL would leave dev->renderer->ops.* (and any cached COM vtables)
+    * pointing into unmapped or reused memory. */
+   NPT_CALL_ONCE(g_dll_pinned, {
+      HMODULE self = NULL;
+      GetModuleHandleExW(
+         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+         (LPCWSTR)(uintptr_t)&npt_pin_current_module_once,
+         &self);
+   });
+}
 
 struct npt_device *
 npt_device_peek_wine(void)
@@ -592,6 +613,8 @@ npt_device_acquire(void)
 {
    if (npt_unixlib_ensure_init() != 0)
       return NULL;
+
+   npt_pin_current_module_once();
 
    struct npt_unix_singleton_acquire_params ap = { 0 };
    npt_wine_unix_call(npt_unix_singleton_acquire, &ap);
