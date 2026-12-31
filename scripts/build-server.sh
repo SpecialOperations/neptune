@@ -4,6 +4,7 @@
 # The server loads DXMT at run time: NPT_BACKEND=dxmt NPT_D3D11_LIBRARY_PATH=... NPT_DXGI_LIBRARY_PATH=...
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
 PFX="$HERE/build/prefix"
 DL="$HERE/build/dl"
 EPOXY_URL=https://download.gnome.org/sources/libepoxy/1.5/libepoxy-1.5.10.tar.xz
